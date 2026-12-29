@@ -258,6 +258,43 @@ test('新旧 PowerShell 保留参数原文，通过宿主标准输入发送大�
   }
 })
 
+test('Windows Desktop 等待脚本返回，与 Web 仅在工作区写入模式使用临时文件并完整清理', async t => {
+  const node = process.execPath
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gg-desktop-'))
+  t.after(() => cleanup(dir))
+  const runtime = { ...process, platform: 'win32', execPath: 'DeepSeek Harness.exe', versions: { ...process.versions } }
+  t.mock.getter(globalThis, 'process', () => runtime)
+  const script = String.raw`
+    const assert = require('node:assert/strict');
+    const input = '中文提交\nsecond line\n';
+    assert.equal(execGit(['stripspace'], { input, encoding: 'utf8', maxBuffer: 1024 }), input);
+    assert.equal(execGit(['var', 'GIT_EDITOR'], { encoding: 'utf8', maxBuffer: 128 }).trim(), ':');
+    assert.throws(() => execGit(['rev-parse', '--verify', 'missing'], { maxBuffer: 4096 }),
+      error => error.status === 128 && error.stderr.length > 0);
+    assert.throws(() => execGit(['--version'], { maxBuffer: 1 }),
+      error => error.code === 'ENOBUFS' && Buffer.isBuffer(error.stdout) && error.stdout.length === 1);
+  `
+  const run = (dialect, mode = 'workspace-write') => new helpers.GitRepositoryService({
+    program: { dialect }, resolve: spec => spec, run: async spec => spec,
+  }).run(dir, { script }, undefined, undefined, undefined, { mode })
+  const web = await run('pwsh')
+  assert.equal(web.command, "& 'DeepSeek Harness.exe' -")
+  const plain = await run('pwsh', 'read-only')
+  assert.notEqual(plain.stdin, web.stdin)
+  runtime.versions.electron = '44'
+  const { command, stdin } = await run('pwsh')
+  assert.equal(command, "& 'DeepSeek Harness.exe' - | Out-String -Stream")
+  assert.equal(stdin, web.stdin)
+  execFileSync(node, ['-'], { cwd: dir, input: stdin, env: { ...process.env, TMPDIR: dir, TMP: dir, TEMP: dir } })
+  assert.deepEqual(fs.readdirSync(dir), [])
+  for (const mode of ['read-only', 'danger-full-access']) assert.equal((await run('pwsh', mode)).stdin, plain.stdin)
+  const bash = await run('bash')
+  assert.equal(bash.command, "'DeepSeek Harness.exe' -")
+  assert.equal(bash.stdin, plain.stdin)
+  runtime.platform = 'darwin'
+  assert.deepEqual(await run('pwsh'), { ...web, stdin: plain.stdin })
+})
+
 test('新版 shell.execute 真实执行暂存、取消、提交提议、贮藏及修改提交说明', async () => {
   const dir = createRepo()
   try {
