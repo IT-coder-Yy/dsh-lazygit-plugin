@@ -50,6 +50,20 @@ test('工作台与 Git 助手请求保留部署路径前缀和取消信号', asy
   } finally { global.fetch = previous }
 })
 
+test('新版 DSH 在路由前返回纯文本错误时显示本地化消息，保留原有 JSON 错误', async (t) => {
+  const { rpc, messageText, setLanguage } = loadClientPlugin().__testing
+  const request = { action: 'state', sessionId: 'main' }
+  const legacy = { ok: false, error: 'forbidden' }
+  const responses = [401, 403, 503].map(status => new Response('private server details', { status }))
+  responses.push(Response.json(legacy, { status: 403 }))
+  t.mock.method(global, 'fetch', async () => responses.shift())
+  await assert.rejects(rpc(request), /请重新登录 DSH 后重试/)
+  await assert.rejects(rpc(request), /DSH 拒绝了 Git 工作台的访问请求/)
+  setLanguage('en')
+  await assert.rejects(rpc(request), error => messageText(error.message) === 'Git workbench request failed (HTTP 503)')
+  assert.deepStrictEqual(await rpc(request), legacy)
+})
+
 test('Client 注册原生右栏标签、工具栏入口并将分析隔离到侧会话', async (t) => {
   const clientPlugin = loadClientPlugin()
   assert.deepStrictEqual(clientPlugin.inject, ['slots', 'timer', 'sidebarRight', 'sidebarRightTabs', 'sessions', 'conversation'])
