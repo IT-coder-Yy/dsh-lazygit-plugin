@@ -3,10 +3,9 @@ const worker = String.raw`
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { execFileSync } = require('node:child_process');
 const env = { ...process.env };
 const literal = names => names.map(name => ':(literal)' + name);
-const git = (args, extra = {}) => execFileSync('git', args, { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024, stdio: ['pipe', 'pipe', 'pipe'], env, ...extra });
+const git = (args, extra = {}) => execGit(args, { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024, stdio: ['pipe', 'pipe', 'pipe'], env, ...extra });
 let temporary;
 try {
   process.chdir(git(['rev-parse', '--show-toplevel']).trim());

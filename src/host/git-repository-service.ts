@@ -1,6 +1,7 @@
 import { conflictWorkerCommand } from './conflict-worker'
 import { createStashCommand } from './stash-worker'
 import { proposalSnapshotCommand } from './proposal-snapshot'
+import { gitWorkerPrelude } from './worker-git'
 import type {
   ActionErrorCode,
   ActionFailureReason,
@@ -242,7 +243,12 @@ export class GitRepositoryService {
     this.quote = isPowerShell(shell) ? quotePowerShellArg : quoteShellArg
   }
 
-  private workerCommand({ script, input }: WorkerCommand) {
+  private isWindowsWorkspace(policy: unknown): boolean {
+    return process.platform === 'win32' && isPowerShell(this.shell)
+      && (policy as { mode?: string } | undefined)?.mode === 'workspace-write'
+  }
+
+  private workerCommand({ script, input }: WorkerCommand, policy?: unknown) {
     // Both Shell generations accept stdin. Avoid shell expansion and command
     // length limits even for a full conflict file, without bypassing the sandbox.
     const node = this.quote(process.execPath)
@@ -250,9 +256,10 @@ export class GitRepositoryService {
     const desktop = pwsh && process.platform === 'win32' && !!process.versions.electron
     // Pipe Electron's output so PowerShell waits for the Windows GUI process to finish.
     const command = (pwsh ? '& ' : '') + node + ' -' + (desktop ? ' | Out-String -Stream' : '')
-    if (!input) return { command, stdin: script }
+    const stdin = gitWorkerPrelude(this.isWindowsWorkspace(policy)) + script
+    if (!input) return { command, stdin }
     const encoded = Buffer.from(JSON.stringify(input)).toString('base64')
-    return { command, stdin: `const input = JSON.parse(Buffer.from('${encoded}', 'base64').toString());\n${script}` }
+    return { command, stdin: `const input = JSON.parse(Buffer.from('${encoded}', 'base64').toString());\n${stdin}` }
   }
 
   async proposalSnapshot(workdir: string, policy?: unknown): Promise<string> {
@@ -271,7 +278,7 @@ export class GitRepositoryService {
   async run(workdir: string, command: string | WorkerCommand, timeoutMs = 20_000, stdoutMaxBytes = 30_000, signal?: AbortSignal, sandboxPolicy?: unknown): Promise<GitRunResult> {
     if (!this.shell) return { exitCode: -1, stderr: { text: 'shell 服务不可用' } }
     try {
-      const execution = typeof command === 'string' ? { command } : this.workerCommand(command)
+      const execution = typeof command === 'string' ? { command } : this.workerCommand(command, sandboxPolicy)
       const specification = this.shell.resolve({ ...execution, workdir, timeoutMs, stdoutMaxBytes, signal, ...(sandboxPolicy ? { sandboxPolicy } : {}) })
       return await runShell(this.shell, specification)
     } catch (error) {

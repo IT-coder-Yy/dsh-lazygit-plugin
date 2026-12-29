@@ -4,10 +4,9 @@ const worker = String.raw`
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const { execFileSync } = require('node:child_process');
 const LIMIT = 48 * 1024;
 const fail = (message, code = 'STATE_CONFLICT') => { throw Object.assign(new Error(message), { code }); };
-const git = (...args) => execFileSync('git', args, { encoding: 'utf8', maxBuffer: 8 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_EDITOR: 'true', GIT_SEQUENCE_EDITOR: 'true' } });
+const git = (...args) => execGit(args, { encoding: 'utf8', maxBuffer: 8 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_EDITOR: 'true', GIT_SEQUENCE_EDITOR: 'true' } });
 const hash = value => crypto.createHash('sha256').update(value).digest('hex');
 const exists = file => fs.existsSync(file);
 const gitPath = name => git('rev-parse', '--git-path', name).trim();
@@ -125,7 +124,7 @@ function detail(file) {
     if (!['100644', '100755'].includes(row.mode)) return { exists: true, text: null, mode: row.mode, reason: '符号链接或子模块，请使用外部工具处理' };
     const size = Number(git('cat-file', '-s', row.oid).trim());
     if (size > LIMIT) return { exists: true, text: null, mode: row.mode, reason: '文件超过 48 KiB，请使用外部工具处理' };
-    return version(execFileSync('git', ['cat-file', 'blob', row.oid], { maxBuffer: LIMIT + 1024 }), row.mode);
+    return version(execGit(['cat-file', 'blob', row.oid], { maxBuffer: LIMIT + 1024 }), row.mode);
   });
   const op = operationState();
   const squash = op.mergeMode === 'squash' ? squashState() : null;
