@@ -1365,6 +1365,54 @@ test('压缩合并可完成或中止，存在冲突时阻止完成，中止必�
   ui.cleanup()
 })
 
+test('Windows 同步时 sh.exe 初始化错误直接提示，轮询恢复不自动分析，手动分析后显示新回复', async t => {
+  const failure = { code: 'WINDOWS_SIGNAL_PIPE', command: 'git push origin main', message: 'push failed', stderr: 'Win32 error 5' }
+  const requests = []
+  let poll, proposal = null
+  let chat = { running: false, reply: '上一条回复', error: '上一次错误' }
+  t.mock.method(global, 'fetch', async (_, options) => {
+    const request = JSON.parse(options.body)
+    if (request.action === 'state') return { json: async () => ({ ok: true, proposal, chat }) }
+    requests.push(request)
+    return { json: async () => ({ ok: true }) }
+  })
+  const ui = stashHarness(null, 'GitWorkbenchPanel')
+  t.after(ui.cleanup)
+  Object.assign(ui.props, { renderChat: () => null, intervalFn: fn => { poll = fn } })
+  const text = () => ui.nodes().map(node => node.args[2]).filter(value => typeof value === 'string').join('\n')
+  await ui.render(); await ui.render()
+  const child = ui.nodes().find(node => node.args[1]?.onFailure)
+  child.args[1].onFailure({ ok: false, code: 'GIT_FAILED', failure, analysis: { proposalId: 'direct' } })
+  await ui.render(); await ui.render()
+  assert.match(text(), /Windows 沙箱.*sh\.exe.*信号管道/)
+  assert.match(text(), /本地目录.*HTTP.*系统终端/)
+  assert.match(text(), /git push origin main/)
+  assert.match(text(), /Win32 error 5/)
+  assert.doesNotMatch(text(), /上一条回复|上一次错误/)
+  assert.ok(ui.button('重新分析'))
+
+  proposal = { proposalId: 'restored', status: 'failed', needsAgentAnalysis: true, failure: { ...failure, code: 'WINDOWS_MSYS_INIT', stderr: '0xC0000022' } }
+  poll(); await ui.render(); await ui.render()
+  assert.match(text(), /Windows 沙箱.*sh\.exe.*MSYS/)
+  ui.button('EN').args[1].onClick()
+  poll(); await ui.render(); await ui.render()
+  assert.match(text(), /Windows sandbox.*sh\.exe.*MSYS/)
+  assert.doesNotMatch(text(), /signal pipe/)
+  assert.match(text(), /local directory.*HTTP.*system terminal/)
+  assert.doesNotMatch(text(), /上一条回复|上一次错误/)
+  assert.deepEqual(requests, [])
+  ui.button('Retry analysis').args[1].onClick()
+  await ui.render(); await ui.render()
+  assert.deepEqual(requests, [{ action: 'request-analysis', sessionId: ui.props.sessionId, proposalId: 'restored', retry: true }])
+  assert.doesNotMatch(text(), /上一条回复|上一次错误/)
+  proposal.analysisRequestedAt = Date.now()
+  chat = { running: false, reply: '手动分析结果' }
+  poll(); await ui.render(); await ui.render()
+  assert.match(text(), /手动分析结果/)
+  assert.doesNotMatch(text(), /Windows sandbox/)
+  assert.equal(requests.length, 1)
+})
+
 test('建议页聊天默认折叠，错误自动分析一次，展示追问，取消后不重启并允许重试', async t => {
   const slots = [], effects = [], requests = []
   let cursor = 0, tree, poll

@@ -509,12 +509,95 @@ test('Web 操作复用 DSH Connection 认证，拒绝未登录与不可信来源
   }
 })
 
-function webRoute(connection) {
+function webRoute(connection, extra = {}) {
   let route
-  const services = { webServer: { register(definition) { route = definition } }, connection }
+  const services = { ...extra, webServer: { register(definition) { route = definition } }, connection }
   plugin.apply({ get: key => services[key] })
   return route
 }
+
+const signalPipe = "C:\\Program Files\\Git\\usr\\bin\\sh.exe: *** fatal error - couldn't create signal pipe, Win32 error 5"
+const msysInit = 'sh.exe: *** fatal error - NtCreateDirectoryObject(\\BaseNamedObjects\\msys-2.0S5-168a4e9336f4fb90): 0xC0000022'
+const workspace = { mode: 'workspace-write' }
+
+function mockWindows(t) {
+  const runtime = { ...process, platform: 'win32' }
+  t.mock.getter(globalThis, 'process', () => runtime)
+  return runtime
+}
+
+test('工作台 fetch 遇到 Windows 信号管道故障时保留原错误和手动分析记录', async t => {
+  mockWindows(t)
+  const sessionId = 'signal-pipe-fetch'
+  t.mock.method(helpers.GitRepositoryService.prototype, 'fetchRemote', async () => ({
+    ok: false, code: 'GIT_FAILED', message: '获取远程更新失败', diagnostics: signalPipe,
+  }))
+  const route = webRoute({ requestRejection: () => undefined }, {
+    sessions: { get: () => ({ header: { cwd: '/tmp/repo' } }) },
+    sandboxPolicy: { resolve: () => workspace },
+    shell: { program: { dialect: 'pwsh' }, resolve: spec => spec, run: async () => ({ stdout: { text: '## main' } }) },
+  })
+  const { body } = await callHttp(route.handler, { action: 'fetch', sessionId, operationId: 'fetch-1', remote: 'origin' })
+  assert.strictEqual(body.ok, false)
+  assert.strictEqual(body.code, 'GIT_FAILED')
+  assert.strictEqual(body.failure.code, 'WINDOWS_SIGNAL_PIPE')
+  assert.strictEqual(body.failure.source, 'workbench')
+  assert.strictEqual(body.failure.stderr, signalPipe)
+  assert.strictEqual(body.failure.diagnostics, '## main')
+  assert.ok(!body.recovery)
+  const record = helpers.findProposal(sessionId, body.analysis.proposalId)
+  assert.strictEqual(record.needsAgentAnalysis, true)
+  assert.deepStrictEqual(record.failure, body.failure)
+})
+
+test('提议只根据失败步骤识别 Git 同步时的 sh.exe 故障，保留已执行步骤', async t => {
+  mockWindows(t)
+  const shell = {
+    program: { dialect: 'pwsh' }, resolve: spec => spec,
+    run: async ({ command }) => command.includes('status')
+      ? { exitCode: 0, stdout: { text: '## main' } }
+      : { exitCode: 128, stderr: { text: command.includes('fetch') ? msysInit : signalPipe + '\nerror: failed to push some refs' } },
+  }
+  for (const [failed, code] of [
+    ['git pull --ff-only', 'WINDOWS_SIGNAL_PIPE'], ['git push -u origin main', 'WINDOWS_SIGNAL_PIPE'],
+    ['git fetch origin', 'WINDOWS_MSYS_INIT'], ['git stash push', 'GIT_FAILED'],
+  ]) {
+    const steps = ['git status', failed].map(command => ({ command, result: null }))
+    const proposal = storedProposal({ command: 'git status && ' + failed, steps })
+    const result = await helpers.executeRegisteredProposal(shell, proposal, undefined, workspace)
+    assert.strictEqual(result.ok, false)
+    assert.strictEqual(result.failure.code, code)
+    assert.strictEqual(result.failure.command, failed)
+    assert.strictEqual(result.failure.stderr, steps[1].result.stderr)
+    assert.strictEqual(result.failure.mayHavePartialChanges, true)
+    assert.strictEqual(result.recovery, null)
+    assert.strictEqual(result.analysis.proposalId, proposal.proposalId)
+  }
+})
+
+test('普通同步错误、仅诊断出现的信号管道信息和其他环境不改变错误码', async t => {
+  const runtime = mockWindows(t)
+  const cases = [
+    { error: 'Permission denied (publickey).' },
+    { error: '! [rejected] main -> main (non-fast-forward)' },
+    { error: signalPipe.replace('sh.exe', 'bash.exe') },
+    { error: signalPipe + '0' },
+    { error: msysInit.replace('msys-', 'other-') },
+    { error: msysInit.replace('0xC0000022', '0xC0000034') },
+    { error: msysInit, mode: 'danger-full-access' },
+    { error: 'fatal: failed to push', diagnostics: signalPipe },
+    { code: 'TIMEOUT' }, { code: 'STATE_CONFLICT' },
+    { mode: 'read-only' }, { mode: 'danger-full-access' }, { platform: 'linux' },
+  ]
+  for (const [index, entry] of cases.entries()) {
+    const { error = signalPipe, diagnostics = '', code = 'GIT_FAILED', mode = 'workspace-write' } = entry
+    runtime.platform = entry.platform ?? 'win32'
+    const shell = { program: { dialect: 'pwsh' }, resolve: spec => spec, run: async () => ({ stdout: { text: diagnostics } }) }
+    const result = await helpers.recoverFailedCommand(shell, 'pipe-negative', '/tmp/repo', String(index),
+      'push', 'git push', '推送失败', error, code, '', { mode })
+    assert.strictEqual(result.failure.code, code, JSON.stringify(entry))
+  }
+})
 
 test('新版 WebServer 只信任宿主传入的 owner 身份，保留请求限制', async () => {
   const route = webRoute({ admit() { assert.fail('WebServer 已完成认证') } })

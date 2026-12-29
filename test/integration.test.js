@@ -83,6 +83,34 @@ test('新版目录切换使旧建议失效，同时保留显式 workdir 和新�
   } finally { cleanup(original); cleanup(current) }
 })
 
+test('git_repo_state 区分当前分支、无上游分支和本地远程跟踪引用，读取失败仍返回原状态', async t => {
+  const dir = createRepo(), shell = makeShell(dir), registered = new Map()
+  const run = t.mock.method(shell, 'run')
+  const git = (...args) => execFileSync('git', args, { cwd: dir, encoding: 'utf8' }).trim()
+  try {
+    git('remote', 'add', 'team', '../local-__REFS__-only')
+    git('update-ref', 'refs/remotes/team/trunk', 'HEAD')
+    git('symbolic-ref', 'refs/remotes/team/HEAD', 'refs/remotes/team/trunk')
+    git('branch', '--set-upstream-to=team/trunk', 'main')
+    git('branch', 'feature/no-upstream')
+    git('branch', 'ghp_' + 'x'.repeat(30))
+    const services = { shell, tools: { register: tool => registered.set(tool.name, tool) } }
+    plugin.apply({ get: key => services[key] })
+    const read = () => registered.get('git_repo_state').execute({ workdir: dir }, {})
+    const state = await read()
+    assert.equal(run.mock.callCount(), 1)
+    assert.equal(state.branch, 'main')
+    assert.ok(state.remotes.startsWith(git('remote', '-v') + '\n'))
+    assert.match(state.remotes, /^HEAD refs\/heads\/main → refs\/remotes\/team\/trunk$/m)
+    assert.match(state.remotes, /^refs\/heads\/feature\/no-upstream → 无上游$/m)
+    assert.match(state.remotes, /^refs\/remotes\/team\/trunk$/m)
+    assert.match(state.remotes, /REDACTED_GITHUB_TOKEN/)
+    assert.doesNotMatch(state.remotes, /team\/HEAD|ghp_|origin\/main/)
+    shell.run = request => run({ ...request, command: request.command.replace('git for-each-ref ', 'git for-each-ref --invalid-option ') })
+    assert.deepStrictEqual(await read(), { ...state, remotes: git('remote', '-v') })
+  } finally { cleanup(dir) }
+})
+
 test('冷会话切换 worktree 后沿用宿主的实际可写边界，恢复失败时不执行命令', async () => {
   const original = '/project', checkout = '/checkouts/topic'
   const session = { header: { cwd: original } }

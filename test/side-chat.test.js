@@ -188,6 +188,33 @@ test('侧边会话写工具被拦截，主会话不受影响；执行反馈只�
   assert.equal(f.parent.inbox.nextTurn.length, 0)
 })
 
+test('Windows 信号管道故障只注入反馈，手动分析才唤醒助手且不要求登记修复命令', async () => {
+  const f = fixture()
+  const failure = { code: 'WINDOWS_SIGNAL_PIPE', command: 'git push', message: '推送失败' }
+  const proposal = { sessionId: 'main', proposalId: 'pipe', failure }
+  const persist = async () => {}
+  await f.service.requestAnalysis(proposal, persist)
+  assert.deepEqual(f.saved, {}, '自动分析不应创建侧聊')
+  assert.equal(proposal.analysisRequestedAt, undefined)
+
+  const { sessionId } = await f.service.open('main')
+  const child = f.agents.get(sessionId)
+  await f.service.feedback('main', proposal.proposalId, { ok: false, failure })
+  assert.equal(child.inbox.nextStep.length, 1)
+  assert.equal(child.inbox.nextStep[0].source.proposalId, proposal.proposalId)
+  assert.match(child.inbox.nextStep[0].content[0].text, /WINDOWS_SIGNAL_PIPE/)
+  assert.equal(child.inbox.nextTurn.length, 0)
+
+  await f.service.requestAnalysis(proposal, persist, true)
+  assert.ok(proposal.analysisRequestedAt)
+  assert.equal(child.inbox.nextTurn.length, 1)
+  const prompt = child.inbox.nextTurn[0].content[0].text
+  assert.match(prompt, /不要建议切换分支、重试同步/)
+  assert.doesNotMatch(prompt, /调用 git_propose/)
+  await f.service.feedback('main', 'other', { ok: false, failure: { code: 'GIT_FAILED' } })
+  assert.equal(child.inbox.nextTurn[1].source.proposalId, 'other')
+})
+
 test('真实仓库快照识别同状态内容变化、未跟踪文件变化及分支变化', async () => {
   const dir = createRepo()
   try {
