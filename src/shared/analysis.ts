@@ -1,5 +1,9 @@
 import type { GitFailureContext } from './contracts'
 
+export function isWindowsShellFailure(failure?: GitFailureContext): boolean {
+  return failure?.code === 'WINDOWS_SIGNAL_PIPE' || failure?.code === 'WINDOWS_MSYS_INIT'
+}
+
 export function buildAgentRepairPrompt(failure: GitFailureContext): string {
   return [
     '[Git 工作台修复分析请求]',

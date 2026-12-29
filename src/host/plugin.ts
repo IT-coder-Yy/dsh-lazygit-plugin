@@ -13,6 +13,7 @@ import { registerLazyGitActions, type WebServerService, type ConnectionService }
 import { SideChatService } from './side-chat'
 import { openStorage } from './storage'
 import { generateCommitMessage } from './commit-message'
+import { isWindowsShellFailure } from '../shared/analysis'
 import type { GitFailureContext } from '../shared/contracts'
 import {
   ProposalService,
@@ -402,6 +403,19 @@ function executionError(proposal: StoredProposal | null, error: string): Proposa
   }
 }
 
+// Match the failed Git process only. Repository diagnostics can contain arbitrary commit messages.
+function failureCode(code: string, command: string, output: string, policy: unknown): string {
+  if (code !== 'GIT_FAILED' || process.platform !== 'win32'
+    || (policy as { mode?: SandboxMode } | undefined)?.mode !== 'workspace-write') return code
+  const cause = /(?:^|[\\/])sh\.exe: \*{3} fatal error - (.+)/im.exec(output)?.[1]
+  if (!cause) return code
+  const parsed = parseCommand(command)
+  if (!parsed.ok || !['fetch', 'pull', 'push'].includes(parsed.subcommand)) return code
+  if (/^couldn't create signal pipe, Win32 error 5\b/i.test(cause)) return 'WINDOWS_SIGNAL_PIPE'
+  if (/^NtCreateDirectoryObject\(\\BaseNamedObjects\\msys-[\w.-]+\): 0xC0000022\b/i.test(cause)) return 'WINDOWS_MSYS_INIT'
+  return code
+}
+
 async function executeRegisteredProposal(
   shell: ShellService | null | undefined,
   proposal: StoredProposal | null | undefined,
@@ -427,11 +441,12 @@ async function executeRegisteredProposal(
   const lastResult = (failedStep ? failedStep.result : last?.result) as StepExecutionResult | null | undefined
   const diagnostics = ok ? '' : await captureDiagnostics(shell, proposal.workdir, policy)
   const error = ok ? '' : redactSecrets((lastResult && (lastResult.stderr || lastResult.stdout)) || 'git 退出码 ' + (lastResult ? lastResult.exitCode : -1))
+  const command = failedStep?.command || proposal.command
   const failure: GitFailureContext | undefined = ok ? undefined : {
     source: 'proposal',
-    code: lastResult?.timedOut === true ? 'TIMEOUT' : 'GIT_FAILED',
+    code: failureCode(lastResult?.timedOut ? 'TIMEOUT' : 'GIT_FAILED', command, error, policy),
     action: 'execute',
-    command: failedStep?.command || proposal.command,
+    command,
     message: error,
     stdout: redactSecrets(lastResult ? lastResult.stdout : ''),
     stderr: redactSecrets(lastResult ? lastResult.stderr : ''),
@@ -442,7 +457,7 @@ async function executeRegisteredProposal(
     occurredAt: Date.now(),
   }
   proposal.failure = failure
-  const recovery = ok ? null : buildRecovery(proposal, failedStep, diagnostics)
+  const recovery = ok || isWindowsShellFailure(failure) ? null : buildRecovery(proposal, failedStep, diagnostics)
   if (recovery && recovery.command && failure) {
     const corrected = registerRecoveryProposal(proposal, recovery, failure)
     if (corrected) recovery.proposalId = corrected.proposalId
@@ -559,7 +574,7 @@ async function recoverFailedCommand(
   const diagnostics = await captureDiagnostics(activeShell, workdir, policy)
   const failure: GitFailureContext = {
     source: 'workbench',
-    code: errorCode,
+    code: failureCode(errorCode, command, errorOutput, policy),
     action,
     command,
     message,
@@ -571,7 +586,8 @@ async function recoverFailedCommand(
     mayHavePartialChanges: reason !== 'BRANCH_EXISTS',
     occurredAt: Date.now(),
   }
-  const recovery = buildRecoveryForCommand(command, message + '\n' + errorOutput + '\n' + diagnostics, reason)
+  const recovery = isWindowsShellFailure(failure) ? null
+    : buildRecoveryForCommand(command, message + '\n' + errorOutput + '\n' + diagnostics, reason)
   if (!recovery?.command) {
     const failed = registerFailureProposal(sessionId, workdir, command, failure)
     if (failed) {
