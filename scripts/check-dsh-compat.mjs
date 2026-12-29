@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { cpSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
@@ -19,6 +19,11 @@ const project = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const root = mkdtempSync(join(tmpdir(), 'lazygit-dsh-compat-'))
 const repo = join(root, 'repo')
 mkdirSync(repo)
+// Do not inherit the caller's hooks, signing keys or process-local Git overrides.
+for (const key of Object.keys(process.env)) if (key.startsWith('GIT_')) delete process.env[key]
+process.env.GIT_CONFIG_GLOBAL = join(root, '.gitconfig')
+process.env.GIT_CONFIG_NOSYSTEM = '1'
+process.env.GIT_TERMINAL_PROMPT = '0'
 const git = (...args) => execFileSync('git', args, { cwd: repo, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })
 process.env.DSH_HOME = join(root, 'home')
 process.env.DSH_TELEMETRY_DISABLED = '1'
@@ -29,71 +34,147 @@ process.env.DEEPSEEK_BASE_URL = 'http://127.0.0.1:9'
 process.env.DSH_PERMISSION_MODE = 'danger-full-access'
 process.chdir(root)
 let runtime
+// DSH prints the short-lived login URL even when the browser is not auto-opened.
+const log = console.log
+console.log = (...args) => log(...args.map(arg => typeof arg === 'string' ? arg.replace(/([?&]token=)[^&\s]+/g, '$1[redacted]') : arg))
 try {
   git('init', '-q', '-b', 'main')
   git('config', 'user.name', 'Compatibility Test')
   git('config', 'user.email', 'compat@example.invalid')
   git('config', 'commit.gpgsign', 'false')
+  git('config', 'core.autocrlf', 'false')
   writeFileSync(join(repo, 'file.txt'), 'initial\n')
   git('add', '.')
   git('commit', '-qm', 'initial')
+  git('branch', 'compat-base')
+  git('branch', '--set-upstream-to=compat-base', 'main')
   const { runProfile, prepareProfile } = await load('@deepseek-ai/dsh/profile-boot')
   const { createLaunchEnvironmentSnapshot } = await load('@deepseek-ai/dsh-launch-environment')
   prepareProfile('web')
-  const modules = join(process.env.DSH_HOME, 'profiles/web/node_modules')
-  mkdirSync(modules, { recursive: true })
-  symlinkSync(project, join(modules, 'dsh-lazygit-plugin'), 'dir')
-  const patch = join(root, 'plugin.yml')
-  writeFileSync(patch, '- insert:\n    - id: lazygit\n      name: dsh-lazygit-plugin\n')
+  // Exercise the shipped entry points without requiring Windows symlink privileges.
+  const plugin = join(process.env.DSH_HOME, 'profiles/web/node_modules/dsh-lazygit-plugin')
+  mkdirSync(plugin, { recursive: true })
+  for (const file of ['package.json', 'lib', 'lazygit.cordis.yml']) {
+    cpSync(join(project, file), join(plugin, file), { recursive: true })
+  }
   runtime = await runProfile({
     environment: createLaunchEnvironmentSnapshot([{ source: 'process', values: process.env }]),
-    profile: 'web', patchFiles: [patch], args: ['--port', '0', '--no-open'],
+    profile: 'web', patchFiles: [join(plugin, 'lazygit.cordis.yml')], args: ['--port', '0', '--no-open'],
   })
   const { ctx } = runtime
   assert.ok(ctx.get('permissionPresets'), '完整权限预设服务应正常加载')
-  const base = `http://127.0.0.1:${ctx.get('webServer').port}/`
-  const login = await fetch(ctx.get('connection').authenticatedUrl(base), { redirect: 'manual' })
+  const server = ctx.get('webServer')
+  const connection = ctx.get('connection')
+  const base = `http://127.0.0.1:${server.port}/`
+  const entries = []
+  if (typeof connection.authenticatedUrl === 'function') entries.push({ url: connection.authenticatedUrl(base) })
+  else ctx.emit(server, 'webserver/entry-url', base, entries)
+  const entryUrl = entries.find(({ url }) => {
+    const candidate = new URL(url)
+    return candidate.origin === new URL(base).origin && candidate.pathname === '/' && candidate.searchParams.has('token')
+  })?.url
+  assert.ok(entryUrl, 'DSH 应提供本地 Web 登录入口')
+  const login = await fetch(entryUrl, { redirect: 'manual' })
   const cookie = login.headers.getSetCookie().map(value => value.split(';')[0]).join('; ')
   assert.ok(cookie, 'DSH 应颁发浏览器认证 cookie')
   assert.equal((await fetch(base + 'lazygit', { method: 'POST' })).status, 401)
+  assert.equal((await fetch(base + 'lazygit', {
+    method: 'POST', headers: { cookie, 'Sec-Fetch-Site': 'cross-site' },
+  })).status, 403)
   const post = async body => {
     const response = await fetch(base + 'lazygit', {
       method: 'POST', headers: { 'Content-Type': 'application/json', cookie },
-      body: JSON.stringify(body), signal: AbortSignal.timeout(30_000),
+      body: JSON.stringify(body), signal: AbortSignal.timeout(90_000),
     })
-    assert.equal(response.status, 200)
+    if (response.status !== 200) assert.fail(`${body.action} HTTP ${response.status}: ${await response.text()}`)
     return response.json()
   }
   const controller = ctx.get('sessionController')
-  const { sessionId } = await controller.create({ cwd: repo })
+  const workspace = process.env.DSH_BROWSER_DIR && ctx.get('workspaceController')
+    ? (await ctx.get('workspaceController').create({ path: repo })).workspace
+    : undefined
+  const { sessionId } = await controller.create(workspace ? { workspaceId: workspace.workspaceId } : { cwd: repo })
+  if (process.env.DSH_BROWSER_DIR) await controller.rename({ sessionId, title: 'Git Compatibility Test' })
   const { agent, error } = await controller.resolveAgent(sessionId)
   assert.ifError(error)
   const action = (name, extra = {}) => post({ action: name, sessionId, ...extra })
-  const tool = async (name, args = {}) => {
-    const registry = ctx.get('tools'), callId = randomUUID(), signal = AbortSignal.timeout(30_000)
-    // DSH 0.2.2 executes batches; earlier releases execute one call directly.
-    const result = typeof registry.executable === 'function'
-      ? (await registry.execute({ agent, signal, calls: [{ type: 'tool-call', id: callId, name, arguments: JSON.stringify(args) }] })).results[0].result
-      : await registry.execute({ callId, name, arguments: args, agent, signal })
+  const invokeTool = async (name, args, caller) => {
+    const registry = caller.ctx.get('tools'), callId = randomUUID(), signal = AbortSignal.timeout(30_000)
+    // Both generations of batch registries must receive exactly one call.
+    return typeof registry.executable === 'function' || typeof registry.getAll === 'function'
+      ? (await registry.execute({ agent: caller, signal, calls: [{ type: 'tool-call', id: callId, name, arguments: JSON.stringify(args) }] })).results[0].result
+      : await registry.execute({ callId, name, arguments: args, agent: caller, signal })
+  }
+  const tool = async (name, args = {}, caller = agent) => {
+    const result = await invokeTool(name, args, caller)
     assert.equal(result.isError, false, JSON.stringify(result))
     assert.equal(result.value.ok, true, JSON.stringify(result.value))
     return result.value
   }
-  assert.equal((await action('get-summary')).data.topLevel, repo)
-  assert.equal((await tool('git_repo_state')).topLevel, repo)
+  const data = async (name, extra) => {
+    const result = await action(name, extra)
+    assert.equal(result.ok, true, name + ' ' + JSON.stringify(result))
+    return result.data
+  }
+  assert.equal(resolve((await data('get-summary')).topLevel), repo)
+  assert.equal(resolve((await tool('git_repo_state')).topLevel), repo)
+  assert.equal((await data('get-commit-edit-state')).head, git('rev-parse', 'HEAD').trim())
+  assert.deepEqual((await data('get-conflicts')).files, [])
+  assert.equal((await data('get-branches')).branches.find(branch => branch.current)?.name, 'main')
   writeFileSync(join(repo, 'file.txt'), 'changed\n')
-  assert.equal((await action('stage-all', { operationId: randomUUID() })).ok, true)
-  assert.equal((await action('commit', { operationId: randomUUID(), message: 'test: compatibility' })).ok, true)
-  assert.equal(git('log', '-1', '--format=%s').trim(), 'test: compatibility')
+  assert.match((await data('get-diff', { path: 'file.txt' })).diff, /\+changed/)
+  assert.match((await tool('git_diff', { path: 'file.txt' })).diff, /\+changed/)
+  if (process.env.DSH_BROWSER_DIR) {
+    const { checkBrowser } = await import('./check-dsh-browser.mjs')
+    await checkBrowser({ entryUrl, sessionId, repo })
+  }
+  await data('create-stash', { operationId: randomUUID(), message: 'compat', paths: ['file.txt'] })
+  assert.equal(readFileSync(join(repo, 'file.txt'), 'utf8'), 'initial\n')
+  const [stash] = await data('get-stashes')
+  await data('pop-stash', { operationId: randomUUID(), selector: stash.selector, hash: stash.hash })
+  assert.equal(readFileSync(join(repo, 'file.txt'), 'utf8'), 'changed\n')
+  assert.deepEqual(await data('get-stashes'), [])
+  const message = "test: Git's 中文 ‘兼容’ $HOME"
+  await data('stage-all', { operationId: randomUUID() })
+  await data('commit', { operationId: randomUUID(), message })
+  assert.equal(git('log', '-1', '--format=%s').trim(), message)
+  assert.equal((await data('get-commits'))[0].subject, message)
+  const sync = await data('get-sync-state')
+  assert.equal(sync.upstream, 'compat-base')
+  assert.equal(sync.ahead, 1)
+  assert.equal(sync.rebaseInProgress, false)
+  const { token } = await data('get-commit-edit-state')
+  await data('amend-message', { operationId: randomUUID(), token, confirmRisk: true, message: 'test: amend' })
+  assert.equal(git('log', '-1', '--format=%s').trim(), 'test: amend')
+  const ready = await tool('git_propose', { command: 'git branch compat-created', intent: '创建测试分支', explanation: '兼容性测试' })
+  assert.equal(git('branch', '--list', 'compat-created').trim(), '')
+  await data('execute', { proposalId: ready.proposalId })
+  assert.equal(git('branch', '--list', 'compat-created').trim(), 'compat-created')
   const chat = await action('side-chat')
   assert.equal(chat.ok, true, JSON.stringify(chat))
   assert.notEqual(chat.sessionId, sessionId)
   assert.equal((await action('side-chat')).sessionId, chat.sessionId)
   const child = await controller.resolveAgent(chat.sessionId)
   assert.ifError(child.error)
-  const tools = child.agent.ctx.get('tools').schemas(child.agent).map(entry => entry.name)
-  assert.ok(tools.includes('git_propose'))
-  assert.ok(!tools.includes('bash') && !tools.includes('write'))
+  const registry = child.agent.ctx.get('tools')
+  const tools = (registry.getAll ? registry.getAll(child.agent) : registry.schemas(child.agent)).map(entry => entry.name)
+  for (const name of ['git_propose', 'git_repo_state', 'git_diff']) assert.ok(tools.includes(name), name)
+  for (const name of ['bash', 'pwsh', 'write', 'run_code']) assert.ok(!tools.includes(name), name)
+  // Agent-local registrations can still be listed. The execution guard must deny them.
+  const guards = ctx.get('tools')
+  if (typeof guards.checkGuards === 'function') {
+    const allowed = ['git_propose', 'git_repo_state', 'git_diff', 'read', 'read_image']
+    for (const name of new Set(['bash', 'pwsh', 'write', 'run_code', ...tools.filter(name => !allowed.includes(name))])) {
+      const denial = guards.checkGuards({ name, agent: child.agent })
+      assert.match(denial?.reason ?? denial, /点击执行/, name)
+    }
+  } else if (tools.includes('subagent')) {
+    // Older registries expose no separate guard check. Empty arguments cannot start a task.
+    const denied = await invokeTool('subagent', {}, child.agent)
+    assert.equal(denied.isError, true)
+    assert.match(JSON.stringify(denied), /点击执行/)
+  }
+  assert.equal(resolve((await tool('git_repo_state', {}, child.agent)).topLevel), repo)
   const entry = ctx.get('clientModules').graph().entries.find(item => item.id === 'dsh-lazygit-plugin')
   assert.ok(entry, '客户端应进入真实 DSH 模块加载图')
   const bundle = await fetch(new URL(entry.url, base), { headers: { cookie } })
@@ -107,9 +188,12 @@ try {
     git('worktree', 'add', '-qb', 'compat-worktree', worktree)
     await directories.set(agent, worktree)
     assert.equal(agent.session.header.cwd, repo)
-    assert.equal(ctx.get('sandboxPolicy').resolve({ session: agent.session }).workspaceRoot, repo)
-    assert.equal((await action('get-summary')).data.topLevel, worktree)
-    assert.equal((await tool('git_repo_state')).topLevel, worktree)
+    // Older releases keep the original project as the writable root.
+    const expectedRoot = /^0\.2\.[012]-/.test(version) ? repo : worktree
+    assert.equal(ctx.get('sandboxPolicy').resolve({ session: agent.session }).workspaceRoot, expectedRoot)
+    assert.equal(resolve((await data('get-summary')).topLevel), worktree)
+    assert.equal(resolve((await tool('git_repo_state')).topLevel), worktree)
+    assert.equal(resolve((await tool('git_repo_state', {}, child.agent)).topLevel), worktree)
     const stale = await action('execute', { proposalId: proposal.proposalId })
     assert.equal(stale.ok, false)
     assert.match(stale.error, /工作目录已变化/)
@@ -118,6 +202,7 @@ try {
   }
   console.log(`DSH ${version}：Host 加载、客户端分发、认证、Git 读写、助手会话${directories ? '、worktree 切换与旧建议拦截' : '、旧目录接口'}通过。`)
 } finally {
+  console.log = log
   try { await runtime?.shutdown.shutdown(process.exitCode ?? 0) }
-  finally { process.chdir(project); rmSync(root, { recursive: true, force: true }) }
+  finally { process.chdir(project); rmSync(root, { recursive: true, force: true, maxRetries: 5 }) }
 }
