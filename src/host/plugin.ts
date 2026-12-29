@@ -751,7 +751,10 @@ const plugin = {
           if (String(args.intent || '').length > 500 || String(args.explanation || '').length > 4000 || String(args.workdir || '').length > 4096) {
             return { ok: false, proposalId: '', intent: '', command: '', steps: [], explanation: '', risk: 'normal', reasons: [], workdir: '', error: '输入过长：intent 最多 500 字符、explanation 最多 4000 字符、workdir 最多 4096 字符' }
           }
-          const sideContext = chats.parentOf(agentSessionId!) ? await repositoryContextForSession(ctx, sandboxPolicy, sessionId) : null
+          const sideContext = agentSessionId !== sessionId ? await repositoryContextForSession(ctx, sandboxPolicy, sessionId) : null
+          if (agentSessionId !== sessionId && !sideContext) {
+            return { ok: false, proposalId: '', intent: '', command: '', steps: [], explanation: '', risk: 'normal', reasons: [], workdir: '', error: '主会话的仓库不可用，请重新打开工作台' }
+          }
           const workdir = sideContext?.workdir ?? sessionWorkdir(exec, args, ctx)
           const proposalSessionWorkdir = sideContext?.workdir ?? sessionWorkdir(exec, {}, ctx)
           const policy = sideContext?.policy ?? sandboxPolicy?.resolve({ session: exec.agent?.session })
@@ -898,6 +901,7 @@ const plugin = {
           await chats.ready
           const parent = chats.parentOf(sessionIdOf(exec) ?? '')
           const context = parent ? await repositoryContextForSession(ctx, sandboxPolicy, parent) : null
+          if (parent && !context) return { ok: false, isRepo: false, workdir: '', topLevel: '', branch: '', status: '', recentCommits: '', stashes: '', remotes: '', error: '主会话的仓库不可用，请重新打开工作台' }
           const workdir = context?.workdir ?? sessionWorkdir(exec, args, ctx)
           const policy = context?.policy ?? sandboxPolicy?.resolve({ session: exec.agent?.session })
           if (!shell) return { ok: false, isRepo: false, workdir: workdir || '', topLevel: '', branch: '', status: '', recentCommits: '', stashes: '', remotes: '', error: 'shell 服务不可用' }

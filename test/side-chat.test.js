@@ -73,6 +73,54 @@ test('并发打开幂等；同目录不同主会话隔离；仅初始化模型�
   await assert.rejects(f.service.open(first.sessionId), /嵌套/)
 })
 
+for (const api of ['schemas', 'getAll']) test(`冷恢复时通过 ${api} 在首步前限制助手工具，主会话不受影响`, async () => {
+  const f = fixture({ main: { sessionId: 'restored', baseline: 0 } })
+  const child = f.agent('restored'), tools = f.ctx.get('tools'), restrictions = []
+  tools[api] = scope => {
+    assert.equal(scope, child)
+    return ['bash', 'git_propose', 'git_repo_state', 'write', 'git_diff', 'read_image', 'subagent'].map(name => ({ name }))
+  }
+  if (api === 'getAll') delete tools.schemas
+  tools.restrict = filter => restrictions.push(filter)
+  await f.listeners['agent/created']({ agent: f.parent })
+  assert.deepEqual(restrictions, [])
+  await f.listeners['agent/created']({ agent: child })
+  assert.deepEqual(restrictions, [{ allow: ['git_propose', 'git_repo_state', 'git_diff', 'read_image'] }])
+  await f.service.open('main')
+  assert.equal(restrictions.length, 1)
+})
+
+test('PTC 只公开 run_code 时不放开执行入口或隐藏的工具', async () => {
+  const f = fixture(), tools = f.ctx.get('tools')
+  tools.getAll = () => [{ name: 'run_code' }]
+  tools.getRegistration = () => assert.fail('不应绕过根注册表查询隐藏工具')
+  tools.schemas = () => assert.fail('不应回退到未过滤的旧列表')
+  let restriction
+  tools.restrict = filter => { restriction = filter }
+  const { sessionId } = await f.service.open('main')
+  assert.deepEqual(restriction, { allow: [] })
+  assert.match(f.guards[0]({ agent: f.agents.get(sessionId), name: 'run_code' }), /点击执行/)
+  assert.equal(f.guards[0]({ agent: f.parent, name: 'run_code' }), undefined)
+})
+
+test('缺少工具执行保护时拒绝创建助手会话', async () => {
+  const f = fixture()
+  delete f.ctx.get('tools').guard
+  const unsupported = new helpers.SideChatService(f.ctx)
+  await assert.rejects(unsupported.open('main'), /缺少工具执行保护/)
+  assert.deepEqual([...f.agents.keys()], ['main'])
+  assert.deepEqual(f.saved, {})
+})
+
+test('冷会话仅从已持久化的事件分叉，忽略临时补齐的结束事件', async () => {
+  const f = fixture(), query = f.ctx.get('sessionQuery'), observe = query.observeSession
+  f.parent.session.snapshotEvents().push({ seq: 1, type: 'turn/end', data: { reason: { kind: 'cancelled' } } })
+  query.observeSession = async id => ({ ...await observe(id), persistedEventCount: 1 })
+  const { sessionId } = await f.service.open('main')
+  assert.equal(f.saved.main.baseline, 0)
+  assert.deepEqual(f.agents.get(sessionId).session.snapshotEvents(), f.parent.session.snapshotEvents().slice(0, 1))
+})
+
 test('无 inspect 接口时，冷侧会话仍能读取回复并释放观察句柄', async () => {
   const f = fixture(), opened = await f.service.open('main')
   f.agents.get(opened.sessionId).session.snapshotEvents().push({
@@ -132,7 +180,7 @@ test('增量上下文不唤醒；不重复同步；取消后补齐；不复制�
 
 test('侧边会话写工具被拦截，主会话不受影响；执行反馈只发往侧边', async () => {
   const f = fixture(), opened = await f.service.open('main'), child = f.agents.get(opened.sessionId)
-  for (const name of ['shell', 'write', 'subagent', 'unknown']) assert.match(f.guards[0]({ agent: child, name }), /点击执行/)
+  for (const name of ['shell', 'write', 'subagent', 'run_code', 'cua_run_code', 'unknown']) assert.match(f.guards[0]({ agent: child, name }), /点击执行/)
   for (const name of ['read', 'git_propose', 'git_repo_state']) assert.equal(f.guards[0]({ agent: child, name }), undefined)
   assert.equal(f.guards[0]({ agent: f.parent, name: 'shell' }), undefined)
   await f.service.feedback('main', 'proposal-1', { ok: true, command: 'git status' })
@@ -243,6 +291,15 @@ test('侧边提议归属主会话；过期拒绝、成功与重复执行反馈�
     const { execFileSync } = require('node:child_process')
     const branches = execFileSync('git', ['branch', '--list'], { cwd: dir, encoding: 'utf8' })
     assert.match(branches, /fresh/); assert.doesNotMatch(branches, /stale/)
+    const requestCount = requests.length
+    f.agents.delete('main')
+    const stateWithoutParent = await registered.get('git_repo_state').execute({ workdir: dir }, { agent: child })
+    const proposalWithoutParent = await propose('git branch orphan')
+    for (const result of [stateWithoutParent, proposalWithoutParent]) {
+      assert.equal(result.ok, false)
+      assert.match(result.error, /主会话的仓库不可用/)
+    }
+    assert.equal(requests.length, requestCount, '主会话不可用时不能在助手目录或显式传入的目录执行命令')
   } finally { cleanup(dir) }
 })
 
