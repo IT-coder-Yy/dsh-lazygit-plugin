@@ -24,9 +24,12 @@ async function snapshot(directory) {
 }
 
 function runBuild() {
-  const command = process.platform === 'win32' ? 'npm.cmd' : 'npm'
+  // Reuse the invoking npm CLI. Windows cannot spawn npm.cmd directly.
+  const npmCli = process.env.npm_execpath
   return new Promise((resolvePromise, reject) => {
-    const child = spawn(command, ['run', 'build'], { stdio: 'inherit' })
+    const child = npmCli
+      ? spawn(process.execPath, [npmCli, 'run', 'build'], { stdio: 'inherit' })
+      : spawn('npm run build', { shell: true, stdio: 'inherit' })
     child.once('error', reject)
     child.once('exit', (code, signal) => {
       if (code === 0) resolvePromise()
