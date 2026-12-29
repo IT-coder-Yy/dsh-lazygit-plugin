@@ -1,5 +1,3 @@
-import { quoteShellArg } from './command-policy'
-
 // Hash inside the existing Shell sandbox; include contents even when porcelain status is unchanged.
 const worker = String.raw`
 const fs = require('node:fs'), crypto = require('node:crypto');
@@ -22,4 +20,4 @@ for (const file of new Set(git('ls-files','--cached','--others','--exclude-stand
 }
 console.log(hash.digest('hex'));
 `
-export const proposalSnapshotCommand = 'node -e ' + quoteShellArg(worker)
+export const proposalSnapshotCommand = { script: worker }

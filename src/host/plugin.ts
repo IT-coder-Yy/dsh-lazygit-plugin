@@ -23,6 +23,7 @@ import {
 } from './proposal-service'
 import {
   GitRepositoryService,
+  isPowerShell,
   runShell,
   type GitRunResult,
   type ShellService,
@@ -34,6 +35,7 @@ import {
   deriveChecks,
   modernizeCommand,
   parseCommand,
+  quotePowerShellArg,
   quoteShellArg,
   redactAndLimit,
   redactSecrets,
@@ -268,6 +270,7 @@ async function captureDiagnostics(shell: ShellService | null | undefined, workdi
 
 async function runChecks(shell: ShellService | null | undefined, workdir: string, checks: readonly ExpectedCheck[], policy?: unknown): Promise<string[]> {
   if (!shell) return checks.map((check) => check.label)
+  const quote = isPowerShell(shell) ? quotePowerShellArg : quoteShellArg
   const failed: string[] = []
   for (const c of checks) {
     let pass = false
@@ -282,11 +285,11 @@ async function runChecks(shell: ShellService | null | undefined, workdir: string
         const paths = Array.isArray(c.value) ? c.value : String(c.value).split(/\s+/).filter(Boolean)
         pass = true
         for (const path of paths) {
-          const r = await runGit(shell, workdir, 'git diff --cached --quiet -- ' + quoteShellArg(path), 10000, 4096, undefined, policy)
+          const r = await runGit(shell, workdir, 'git diff --cached --quiet -- ' + quote(path), 10000, 4096, undefined, policy)
           if (r.exitCode !== 1) { pass = false; break }
         }
       } else if (c.type === 'branch-gone') {
-        const r = await runGit(shell, workdir, 'git branch --list ' + quoteShellArg(c.value), 10000, 4096, undefined, policy)
+        const r = await runGit(shell, workdir, 'git branch --list ' + quote(c.value), 10000, 4096, undefined, policy)
         pass = r.exitCode === 0 && (r.stdout?.text ?? '').trim() === ''
       } else if (c.type === 'stash-nonempty') {
         const r = await runGit(shell, workdir, 'git stash list', 10000, 4096, undefined, policy)
@@ -296,10 +299,10 @@ async function runChecks(shell: ShellService | null | undefined, workdir: string
         pass = r.exitCode === 0 && (r.stdout?.text ?? '').trim().length === 0
       } else if (c.type === 'clean') {
         const paths = Array.isArray(c.value) ? c.value : String(c.value).split(/\s+/).filter(Boolean)
-        const r = await runGit(shell, workdir, 'git status --porcelain -- ' + paths.map(quoteShellArg).join(' '), 10000, 4096, undefined, policy)
+        const r = await runGit(shell, workdir, 'git status --porcelain -- ' + paths.map(quote).join(' '), 10000, 4096, undefined, policy)
         pass = r.exitCode === 0 && (r.stdout?.text ?? '').trim() === ''
       } else if (c.type === 'no-ahead') {
-        const r = await runGit(shell, workdir, 'git rev-list --count @{u}..HEAD 2>&1', 10000, 4096, undefined, policy)
+        const r = await runGit(shell, workdir, "git rev-list --count '@{u}..HEAD' 2>&1", 10000, 4096, undefined, policy)
         pass = r.exitCode === 0 && (r.stdout?.text ?? '').trim() === '0'
       }
     } catch (e) { pass = false }
@@ -362,7 +365,10 @@ async function executeProposalSteps(shell: ShellService, proposal: StoredProposa
       ok = false
       break
     }
-    const r = await runGit(shell, proposal.workdir, validated.normalized, 120000, 100000, signal, policy)
+    const command = isPowerShell(shell)
+      ? 'git ' + validated.args.slice(1).map(quotePowerShellArg).join(' ')
+      : validated.normalized
+    const r = await runGit(shell, proposal.workdir, command, 120000, 100000, signal, policy)
     const sok = r.exitCode === 0
     const result: StepExecutionResult = {
       ok: sok,

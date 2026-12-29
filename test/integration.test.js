@@ -235,6 +235,29 @@ test('新版 DSH shell.execute 的结果可用于仓库读取和命令诊断', a
   } finally { cleanup(dir) }
 })
 
+test('新旧 PowerShell 保留参数原文，通过宿主标准输入发送大文件和沙箱策略', async () => {
+  const policy = { workspaceRoot: '/project' }
+  for (const shellInfo of [{ pwshPath: 'pwsh' }, { program: { dialect: 'pwsh' } }]) {
+    const specs = []
+    const shell = {
+      ...shellInfo,
+      resolve: request => request,
+      run: async spec => { specs.push(spec); return { exitCode: 0, stdout: { text: '{"ok":true}' } } },
+    }
+    const proposal = { workdir: '/project', steps: [{ command: `git commit -m "Git's ‘中文’"` }] }
+    assert.equal((await executeProposalSteps(shell, proposal, undefined, policy)).ok, true)
+    assert.equal(specs[0].command, "git 'commit' '-m' 'Git''s ‘‘中文’’'")
+    const repository = new helpers.GitRepositoryService(shell)
+    const content = '测'.repeat(16 * 1024)
+    const result = await repository.conflictAction('save-conflict', '/project', { content }, undefined, policy)
+    assert.equal(result.ok, true)
+    assert.match(specs[1].command, /^& '.+' -$/)
+    assert.ok(specs[1].stdin.length > 48 * 1024)
+    assert.ok(!specs[1].command.includes(content))
+    for (const spec of specs) assert.strictEqual(spec.sandboxPolicy, policy)
+  }
+})
+
 test('新版 shell.execute 真实执行暂存、取消、提交提议、贮藏及修改提交说明', async () => {
   const dir = createRepo()
   try {

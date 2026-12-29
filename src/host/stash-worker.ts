@@ -1,12 +1,9 @@
-import { quoteShellArg } from './command-policy'
-
 // File IO stays inside the session's Shell sandbox, just like conflict-worker.
 const worker = String.raw`
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { execFileSync } = require('node:child_process');
-const input = JSON.parse(Buffer.from(process.argv[1], 'base64').toString('utf8'));
 const env = { ...process.env };
 const literal = names => names.map(name => ':(literal)' + name);
 const git = (args, extra = {}) => execFileSync('git', args, { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024, stdio: ['pipe', 'pipe', 'pipe'], env, ...extra });
@@ -92,7 +89,6 @@ try {
 }
 `
 
-export function createStashCommand(message: string, paths: string[] | undefined, includeUntracked: boolean): string {
-  const payload = Buffer.from(JSON.stringify({ message, paths, includeUntracked })).toString('base64')
-  return 'node -e ' + quoteShellArg(worker) + ' ' + quoteShellArg(payload)
+export function createStashCommand(message: string, paths: string[] | undefined, includeUntracked: boolean) {
+  return { script: worker, input: { message, paths, includeUntracked } }
 }

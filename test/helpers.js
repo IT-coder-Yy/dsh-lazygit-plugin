@@ -27,7 +27,8 @@ function makeShell(cwd) {
           cwd: spec.workdir || cwd,
           encoding: 'utf8',
           maxBuffer: 4 * 1024 * 1024,
-          stdio: ['ignore', 'pipe', 'pipe'],
+          input: spec.stdin,
+          stdio: [spec.stdin === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'],
         })
         return { exitCode: 0, signal: null, timedOut: false, aborted: false, timeoutMs: spec.timeoutMs, stdout: { text: stdout }, stderr: { text: '' } }
       } catch (err) {

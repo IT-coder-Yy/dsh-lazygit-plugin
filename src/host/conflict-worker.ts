@@ -1,5 +1,3 @@
-import { quoteShellArg } from './command-policy'
-
 // Runs inside the same Harness Shell sandbox as every Git action. Keeping file IO
 // here avoids bypassing the session's filesystem permissions from the Host process.
 const worker = String.raw`
@@ -7,7 +5,6 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { execFileSync } = require('node:child_process');
-const input = JSON.parse(Buffer.from(process.argv[1], 'base64').toString('utf8'));
 const LIMIT = 48 * 1024;
 const fail = (message, code = 'STATE_CONFLICT') => { throw Object.assign(new Error(message), { code }); };
 const git = (...args) => execFileSync('git', args, { encoding: 'utf8', maxBuffer: 8 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_EDITOR: 'true', GIT_SEQUENCE_EDITOR: 'true' } });
@@ -225,7 +222,7 @@ function main() {
     const full = safePath(input.path);
     if (input.action === 'save-conflict') {
       if (!before.editable) fail('该文件不支持文本编辑');
-      const content = Buffer.from(input.contentBase64, 'base64');
+      const content = Buffer.from(input.content);
       if (content.length > LIMIT || content.includes(0)) fail('结果必须是 48 KiB 以内的 UTF-8 文本', 'INVALID_ARGUMENT');
       const parent = path.dirname(full);
       fs.mkdirSync(parent, { recursive: true });
@@ -292,11 +289,6 @@ catch (error) {
 }
 `
 
-export function conflictWorkerCommand(action: string, payload: Record<string, unknown>): string {
-  const data = { ...payload }
-  if (typeof data.content === 'string') {
-    data.contentBase64 = Buffer.from(data.content).toString('base64')
-    delete data.content
-  }
-  return quoteShellArg(process.execPath) + ' -e ' + quoteShellArg(worker) + ' ' + quoteShellArg(Buffer.from(JSON.stringify({ ...data, action })).toString('base64'))
+export function conflictWorkerCommand(action: string, payload: Record<string, unknown>) {
+  return { script: worker, input: { ...payload, action } }
 }
