@@ -71,6 +71,15 @@ import type {
 
 type TimerFn = (callback: () => void, delayMs: number) => Dispose | void
 
+const browserInterval: TimerFn = (callback, delay) => {
+  const id = window.setInterval(callback, delay)
+  return () => window.clearInterval(id)
+}
+const browserTimeout: TimerFn = (callback, delay) => {
+  const id = window.setTimeout(callback, delay)
+  return () => window.clearTimeout(id)
+}
+
 interface GitWorkbenchActionProps {
   sessionId?: unknown
   openWorkbench(sessionId: string): void
@@ -930,7 +939,6 @@ interface SyncTabProps extends RepositoryTabProps {}
       const [reviewMode, setReviewMode] = React.useState('review')
       const refreshFeedback = useManualRefreshFeedback()
       const selectedRef = React.useRef(null as { path: string; staged: boolean } | null)
-      const manualRefreshRef = React.useRef(false)
       const summaryRequestRef = React.useRef({ controller: null, sequence: 0 } as RequestSlot)
       const diffRequestRef = React.useRef({ controller: null, sequence: 0 } as RequestSlot)
       const generationRequestRef = React.useRef({ controller: null, sequence: 0 } as RequestSlot)
@@ -1009,9 +1017,9 @@ interface SyncTabProps extends RepositoryTabProps {}
       }
 
       const load = (manual = false): Promise<boolean> => {
-        if (!manual && manualRefreshRef.current) return Promise.resolve(false)
+        // A slow Git status must finish before the next automatic poll can replace it.
+        if (!manual && summaryRequestRef.current.controller) return Promise.resolve(false)
         if (manual) {
-          manualRefreshRef.current = true
           setMutationError(null)
           refreshFeedback.begin()
         }
@@ -1038,8 +1046,8 @@ interface SyncTabProps extends RepositoryTabProps {}
           })
         return summaryLoad.then((succeeded) => {
           const current = isTrackedRequestCurrent(summaryRequestRef, request)
+          if (current) summaryRequestRef.current.controller = null
           if (manual && current) refreshFeedback.finish(succeeded)
-          if (manual) manualRefreshRef.current = false
           return current && succeeded
         })
       }
@@ -2474,7 +2482,7 @@ interface SyncTabProps extends RepositoryTabProps {}
     }
 
     const plugin = {
-      inject: ['slots', 'timer', 'sidebarRight', 'sidebarRightTabs', 'sessions', 'conversation'],
+      inject: ['slots', 'sidebarRight', 'sidebarRightTabs', 'sessions', 'conversation'],
       apply(ctx: AnyRecord) {
         if (typeof ctx.effect === 'function') ctx.effect(injectStyles, 'lazygit: styles')
         else injectStyles()
@@ -2482,9 +2490,10 @@ interface SyncTabProps extends RepositoryTabProps {}
         const slots = ctx.get('slots')
         if (!slots) return
 
-        const timer = ctx.get('timer') || ctx.timer
-        const intervalFn = timer && typeof timer.interval === 'function' ? timer.interval.bind(timer) : null
-        const timeoutFn = timer && typeof timer.timeout === 'function' ? timer.timeout.bind(timer) : null
+        // A required timer key would leave the plugin pending on the other Cordis generation.
+        const timer = ctx.get('std:timer') ?? ctx.get('timer')
+        const intervalFn = typeof timer?.interval === 'function' ? timer.interval.bind(timer) : browserInterval
+        const timeoutFn = typeof timer?.timeout === 'function' ? timer.timeout.bind(timer) : browserTimeout
         const openWorkbench = registerWorkbench(ctx, (panelProps) => React.createElement(GitWorkbenchPanel, {
           ...panelProps,
           intervalFn,

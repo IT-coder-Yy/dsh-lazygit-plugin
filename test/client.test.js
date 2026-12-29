@@ -64,37 +64,44 @@ test('新版 DSH 在路由前返回纯文本错误时显示本地化消息，保
   assert.deepStrictEqual(await rpc(request), legacy)
 })
 
-test('Client 注册原生右栏标签、工具栏入口并将分析隔离到侧会话', async (t) => {
-  const clientPlugin = loadClientPlugin()
-  assert.deepStrictEqual(clientPlugin.inject, ['slots', 'timer', 'sidebarRight', 'sidebarRightTabs', 'sessions', 'conversation'])
+function mountClient(extraServices = {}, react = {}) {
+  const clientPlugin = loadClientPlugin(react)
   const registrations = []
   const types = []
   const releases = []
   const opened = []
-  const sent = []
   let released = false
-  let closed = 0
   const services = {
     slots: {
       inject: (_name, callback) => callback(),
       register(definition, renderer) { registrations.push({ definition, renderer }); return () => {} },
     },
-    timer: { interval: () => () => {}, timeout: () => () => {} },
     sidebarRightTabs: { register(definition) { types.push(definition); return () => { released = true } } },
     sidebarRight: { openTabIn: (...args) => opened.push(args) },
-    sessions: {
-      scope: (id) => ({ get: key => { assert.strictEqual(key, 'conversation'); return { send: async (text) => { sent.push([id, text]) } } } }),
-      using: async (id, options, fn) => { assert.strictEqual(id, 'git-child-b'); return fn({ ready: Promise.resolve() }) },
-    },
+    sessions: {},
+    ...extraServices,
   }
   clientPlugin.apply({ get: (key) => services[key], effect: (callback) => { releases.push(callback()) } })
+  return {
+    clientPlugin, registrations, types, opened,
+    body: registrations.find(({ definition }) => definition.name === 'sidebar.right.pane.tab'),
+    toolbar: registrations.find(({ definition }) => definition.name === 'conversation.input.left'),
+    release() {
+      for (const release of releases) if (typeof release === 'function') release()
+      assert.strictEqual(released, true)
+    },
+  }
+}
+
+test('Client 注册原生右栏标签、工具栏入口并将分析隔离到侧会话', () => {
+  const { clientPlugin, registrations, types, opened, body, toolbar, release } = mountClient()
+  assert.deepStrictEqual(clientPlugin.inject, ['slots', 'sidebarRight', 'sidebarRightTabs', 'sessions', 'conversation'])
+  let closed = 0
   assert.strictEqual(types[0].id, 'dsh-lazygit-plugin')
   assert.strictEqual(types[0].kind, 'lazygit')
   assert.strictEqual(types[0].title(), 'Git 工作台')
-  const body = registrations.find(({ definition }) => definition.name === 'sidebar.right.pane.tab')
   assert.strictEqual(body.definition.key, types[0].id)
   assert.ok(!registrations.some(({ definition }) => definition.name === 'details'))
-  const toolbar = registrations.find(({ definition }) => definition.name === 'conversation.input.left')
   const action = toolbar.renderer({ sessionId: 'session-a' })
   action.args[1].openWorkbench('session-a')
   action.args[1].openWorkbench('session-b')
@@ -116,8 +123,62 @@ test('Client 注册原生右栏标签、工具栏入口并将分析隔离到侧�
   assert.strictEqual(panel.args[1].renderChat(true).args[1].collapsed, false)
   tab.visible = false
   assert.strictEqual(body.renderer({ sessionId: 'session-b', useTabInfo: () => ({ tab }) }), null)
-  for (const release of releases) if (typeof release === 'function') release()
-  assert.strictEqual(released, true)
+  release()
+})
+
+test('新旧定时器只选一个，均缺失时仍能轮询和取消', t => {
+  const calls = []
+  const timer = name => ({
+    name,
+    interval(_callback, delay) { calls.push([this.name, 'interval', delay]); return () => calls.push('stop') },
+    timeout(_callback, delay) { calls.push([this.name, 'timeout', delay]); return () => calls.push('cancel') },
+  })
+  const previous = global.window
+  t.after(() => { if (previous === undefined) delete global.window; else global.window = previous })
+  global.window = {
+    setInterval(_callback, delay) { calls.push(['browser', 'interval', delay]); return 1 },
+    clearInterval(id) { assert.equal(id, 1); calls.push('stop') },
+    setTimeout(_callback, delay) { calls.push(['browser', 'timeout', delay]); return 2 },
+    clearTimeout(id) { assert.equal(id, 2); calls.push('cancel') },
+  }
+  const modern = { 'std:timer': timer('modern') }, legacy = { timer: timer('legacy') }
+  for (const [services, source] of [[legacy, 'legacy'], [modern, 'modern'], [{ ...legacy, ...modern }, 'modern'], [{}, 'browser']]) {
+    const { toolbar, body, release } = mountClient(services)
+    const button = toolbar.renderer({ sessionId: 'main' }).args[1]
+    const panel = body.renderer({ sessionId: 'main', useTabInfo: () => ({ tab: { visible: true } }) }).args[1]
+    assert.equal(button.intervalFn, panel.intervalFn)
+    const stop = button.intervalFn(() => {}, 1500)
+    const cancel = panel.timeoutFn(() => {}, 4000)
+    stop()
+    cancel()
+    assert.deepStrictEqual(calls.splice(0), [[source, 'interval', 1500], [source, 'timeout', 4000], 'stop', 'cancel'])
+    release()
+  }
+})
+
+test('侧聊订阅 conversation 子要素，并在退出时释放子会话', async t => {
+  const retained = [], cleanups = []
+  let releases = 0
+  const sessions = {
+    retain(id, options) {
+      retained.push([id, options])
+      return { ready: Promise.resolve(), release: () => { releases++ } }
+    },
+  }
+  t.mock.method(global, 'fetch', async () => Response.json({ ok: true, sessionId: 'child' }))
+  const { toolbar, body, release } = mountClient({ sessions }, {
+    useState: initial => [initial, () => {}],
+    useEffect: effect => cleanups.push(effect()),
+  })
+  const panel = body.renderer({ sessionId: 'main', useTabInfo: () => ({ tab: { visible: true } }) }).args[1]
+  const [SideChat, props] = panel.renderChat(true).args
+  SideChat(props)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepStrictEqual(retained, [['child', { source: 'lazygit', facets: { conversation: true } }]])
+  assert.strictEqual(toolbar.renderer({ sessionId: 'child' }), null)
+  for (const cleanup of cleanups) cleanup?.()
+  assert.equal(releases, 1)
+  release()
 })
 
 test('变更文件按目录树归类，并保留根目录文件', () => {
@@ -845,6 +906,28 @@ test('冲突编辑草稿及风险确认在语言切换后保留', async t => {
     assert.ok(ui.button('Save result'))
     assert.ok(ui.nodes().some(node => node.args.slice(2).includes('当前方内容')))
   } finally { ui.cleanup(); if (previous === undefined) delete global.window; else global.window = previous }
+})
+
+test('慢仓库首次读取期间不重复轮询，完成后恢复，关闭时取消', async t => {
+  const requests = []
+  let poll
+  t.mock.method(global, 'fetch', (_url, { signal }) => new Promise(resolve => requests.push({ signal, resolve })))
+  const ui = stashHarness(() => {}, 'GitChangesTab')
+  ui.props.intervalFn = callback => { poll = callback; return () => {} }
+  const respond = request => request.resolve(Response.json({ ok: true, data: { files: [], branch: 'main', topLevel: '/repo' } }))
+  await ui.render()
+  const skipped = poll()
+  assert.equal(requests.length, 1)
+  assert.equal(requests[0].signal.aborted, false)
+  await skipped
+  respond(requests[0])
+  await ui.render()
+  const next = poll()
+  assert.equal(requests.length, 2)
+  ui.cleanup()
+  assert.equal(requests[1].signal.aborted, true)
+  respond(requests[1])
+  await next
 })
 
 test('AI 生成与提交并排；生成中禁用、成功回填、失败保留原文并丢弃迟到响应', async (t) => {
