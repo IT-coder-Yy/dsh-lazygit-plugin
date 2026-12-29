@@ -1,5 +1,7 @@
 import type { GitFailureContext } from './contracts'
 
+export const BRANCH_STATE_GUIDANCE = '区分失败时的分支和 git_repo_state 当前的 HEAD。无上游仅表示未配置跟踪。引用缺失或输出截断时说明未知，不能凭本地缓存断定远端现状，也不要猜测 origin/main。'
+
 export function isWindowsShellFailure(failure?: GitFailureContext): boolean {
   return failure?.code === 'WINDOWS_SIGNAL_PIPE' || failure?.code === 'WINDOWS_MSYS_INIT'
 }
@@ -16,6 +18,7 @@ export function buildAgentRepairPrompt(failure: GitFailureContext): string {
     '[Git 工作台修复分析请求]',
     'Git 工作台自动诊断请求：请分析下面的 Git 失败。用户尚未授权执行任何修改。',
     '必须先调用 git_repo_state 读取当前仓库、分支、文件、贮藏和远程跟踪状态。',
+    BRANCH_STATE_GUIDANCE,
     ...guidance,
     '用户可读回复使用简短纯文本：给出错误原因和结论；需要澄清时直接提出问题和可选项，不复述完整仓库诊断或内部分析过程。',
     '不要直接执行修复命令，不要绕过 Git 工作台的确认和风险检查。',

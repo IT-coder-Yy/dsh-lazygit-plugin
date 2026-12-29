@@ -893,7 +893,7 @@ const plugin = {
 
       tools.register({
         name: 'git_repo_state',
-        description: '读取当前 git 仓库的只读状态（顶层目录、当前分支、工作区状态、最近提交、stash、远程），用于在提出命令建议前了解仓库现状。只读，不修改任何东西。',
+        description: '只读查看当前仓库的顶层目录、分支、工作区、最近提交和 stash。remotes 包含远程配置，并尽可能列出 HEAD、本地分支及上游、已缓存的远程跟踪引用。不会连接远端。',
         parameters: {
           type: 'object',
           properties: {
@@ -928,6 +928,7 @@ const plugin = {
           const policy = context?.policy ?? sandboxPolicy?.resolve({ session: exec.agent?.session })
           if (!shell) return { ok: false, isRepo: false, workdir: workdir || '', topLevel: '', branch: '', status: '', recentCommits: '', stashes: '', remotes: '', error: 'shell 服务不可用' }
           const command = "echo '__TOP__'; git rev-parse --show-toplevel 2>&1; echo '__BRANCH__'; git branch --show-current 2>&1; echo '__STATUS__'; git status --short --branch 2>&1; echo '__LOG__'; git log --oneline -8 2>&1; echo '__STASH__'; git stash list 2>&1; echo '__REMOTE__'; git remote -v 2>&1"
+            + "; echo '__REFS__'; git for-each-ref --sort=-HEAD --format='%(HEAD)%09%(refname)%09%(upstream)%09%(symref)' refs/heads refs/remotes 2>&1"
           const r = await runGit(shell, workdir, command, 20000, 30000, exec.signal, policy)
           const text = (r.stdout?.text ?? '') + (r.stderr?.text ?? '')
           const keys = ['__TOP__', '__BRANCH__', '__STATUS__', '__LOG__', '__STASH__', '__REMOTE__'] as const
@@ -944,6 +945,14 @@ const plugin = {
           }
           const top = (parts.__TOP__ ?? '').trim()
           const isRepo = /^\/|^[A-Za-z]:[\\/]/.test(top)
+          const [remotes, refs = ''] = (parts.__REMOTE__ ?? '').split(/^__REFS__$/m)
+          const branches = r.exitCode === 0 ? refs.split(/\r?\n/).flatMap((line) => {
+            const [head, ref, upstream, symref] = line.split('\t')
+            if (!ref || symref !== '') return []
+            if (ref.startsWith('refs/remotes/')) return [ref]
+            if (!ref.startsWith('refs/heads/')) return []
+            return [`${head === '*' ? 'HEAD ' : ''}${ref} → ${upstream || '无上游'}`]
+          }) : []
           return {
             ok: true,
             isRepo,
@@ -953,7 +962,7 @@ const plugin = {
             status: redactAndLimit((parts.__STATUS__ ?? '').trim()),
             recentCommits: redactAndLimit((parts.__LOG__ ?? '').trim()),
             stashes: redactAndLimit((parts.__STASH__ ?? '').trim()),
-            remotes: redactAndLimit((parts.__REMOTE__ ?? '').trim()),
+            remotes: redactAndLimit([remotes?.trim(), ...branches].filter(Boolean).join('\n')),
             error: '',
           }
         },
