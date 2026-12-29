@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
-import { buildAgentRepairPrompt } from '../shared/analysis'
+import { buildAgentRepairPrompt, isWindowsShellFailure } from '../shared/analysis'
+import type { GitFailureContext } from '../shared/contracts'
 import type { StoredProposal, ProposalStorageUnit } from './proposal-service'
 import { redactAndLimit } from './command-policy'
 import { openStorage } from './storage'
@@ -173,6 +174,7 @@ export class SideChatService {
   }
 
   async requestAnalysis(proposal: StoredProposal, persist: () => Promise<void>, retry = false): Promise<void> {
+    if (!retry && isWindowsShellFailure(proposal.failure)) return
     const { sessionId } = await this.open(proposal.sessionId)
     await this.serial(proposal.sessionId, async () => {
       if (proposal.closed || proposal.analysisCancelledAt || (proposal.analysisRequestedAt && !retry)) return
@@ -224,6 +226,8 @@ export class SideChatService {
     this.configure(resolved.agent)
     const message = contextMessage('Git 工作台执行结果（用户已点击执行）：\n' + redactAndLimit(JSON.stringify(result), 24000), { proposalId })
     // User-confirmed execution may continue the diagnosis; context synchronization alone never wakes it.
-    resolved.agent.followup(message)
+    const failure = (result as { failure?: GitFailureContext } | null)?.failure
+    if (isWindowsShellFailure(failure)) resolved.agent.inject(message)
+    else resolved.agent.followup(message)
   }
 }

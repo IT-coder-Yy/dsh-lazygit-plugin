@@ -5,6 +5,7 @@ import { GitMergeTab } from './merge-tab'
 import { GitCommitActions } from './commit-actions'
 import { openSideChat, sideChatSessions } from './side-chat'
 import { rpc } from './rpc'
+import { isWindowsShellFailure } from '../shared/analysis'
 import { parseConflictBlocks, chooseConflictBlock, conflictLineRanges } from './conflict-model'
 /**
  * dsh-lazygit-plugin Client half as a static Cordis plugin package.
@@ -1920,7 +1921,7 @@ interface SyncTabProps extends RepositoryTabProps {}
       const language = useLanguage()
       const [tab, setTab] = React.useState('changes')
       const [chatExpanded, setChatExpanded] = React.useState(false)
-      const [chat, setChat] = React.useState({ running: false, reply: '', error: '' })
+      const [chatStatus, setChat] = React.useState({ running: false, reply: '', error: '' })
       const [conflictDirty, setConflictDirty] = React.useState(false)
       const conflictDirtyRef = React.useRef(false)
       conflictDirtyRef.current = conflictDirty
@@ -2010,9 +2011,10 @@ interface SyncTabProps extends RepositoryTabProps {}
         observedProposalIdRef.current = null
         observedFailureRef.current = null
       }, [props.sessionId])
+      const shellFailure = isWindowsShellFailure(pendingAnalysis?.failure)
       React.useEffect(() => {
-        if (pendingAnalysis?.status === 'ready') requestAnalysis()
-      }, [pendingAnalysis?.proposalId, pendingAnalysis?.status])
+        if (pendingAnalysis?.status === 'ready' && !shellFailure) requestAnalysis()
+      }, [pendingAnalysis?.proposalId, pendingAnalysis?.status, shellFailure])
       React.useEffect(() => {
         const check = () => {
           const request = beginTrackedRequest(proposalStateRequestRef)
@@ -2109,9 +2111,15 @@ interface SyncTabProps extends RepositoryTabProps {}
               : tab === 'sync'
                 ? React.createElement(GitSyncTab, { sessionId: props.sessionId, intervalFn: props.intervalFn, revision, onChanged: refresh, onCommand: reportCommand, onFailure: handleFailure, onConflicts: () => setTab('conflicts') })
                 : React.createElement(GitDock, { sessionId: props.sessionId, intervalFn: props.intervalFn, timeoutFn: props.timeoutFn, onFailure: handleFailure, onCommand: reportCommand })
+      const shellHint = shellFailure && pendingAnalysis?.status === 'ready'
+        ? pendingAnalysis.failure.code === 'WINDOWS_SIGNAL_PIPE' ? t('Windows 沙箱阻止了 Git 的 sh.exe 创建信号管道。') : t('Windows 沙箱阻止了 Git 的 sh.exe 初始化 MSYS 运行环境。')
+        : ''
+      const chat = shellFailure && pendingAnalysis?.status !== 'finished' ? { running: false, reply: '', error: '' } : chatStatus
       const analyzing = chat.running || pendingAnalysis?.status === 'requesting' || pendingAnalysis?.status === 'waiting'
       const analysisBanner = tab === 'proposal' && (pendingAnalysis || chat.running || chat.reply || chat.error) ? React.createElement('div', { className: 'gg-analysis', role: 'status' },
-        React.createElement('strong', null, analyzing ? t('正在分析 Git 问题…') : (pendingAnalysis?.status === 'error' || chat.error) ? t('自动分析失败') : chat.reply ? t('助手回复 · 可展开聊天继续讨论') : t('分析已停止或未完成')),
+        React.createElement('strong', null, shellHint ||
+          (analyzing ? t('正在分析 Git 问题…') : (pendingAnalysis?.status === 'error' || chat.error) ? t('自动分析失败') : chat.reply ? t('助手回复 · 可展开聊天继续讨论') : t('分析已停止或未完成'))),
+        shellHint ? React.createElement('div', null, t('如果远端是本地目录，可以改用已配置的 HTTP 远端，或先核对仓库状态，再在系统终端同步。')) : null,
         pendingAnalysis ? renderFailureDetails(pendingAnalysis.failure) : null,
         chat.reply && !chatExpanded ? React.createElement('div', { style: { whiteSpace: 'pre-wrap' } }, chat.reply) : null,
         (pendingAnalysis?.error || chat.error) ? React.createElement('div', { role: 'alert', className: 'gg-workbench-error' }, messageText(pendingAnalysis?.error || chat.error)) : null,
