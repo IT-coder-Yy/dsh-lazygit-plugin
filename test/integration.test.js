@@ -83,6 +83,51 @@ test('新版目录切换使旧建议失效，同时保留显式 workdir 和新�
   } finally { cleanup(original); cleanup(current) }
 })
 
+test('冷会话切换 worktree 后沿用宿主的实际可写边界，恢复失败时不执行命令', async () => {
+  const original = '/project', checkout = '/checkouts/topic'
+  const session = { header: { cwd: original } }
+  const specs = []
+  let route, directory = original, workspaceRoot = original, restores = 0, released = 0
+  const services = {
+    sessionQuery: { observeSession: async () => ({
+      header: session.header,
+      projections: { values: { workingDirectory: directory, sandboxMode: 'workspace-write' } },
+      [Symbol.dispose]() { released++ },
+    }) },
+    sessionController: { async resolveAgent() {
+      restores++
+      return workspaceRoot ? { agent: { session } } : { error: 'missing' }
+    } },
+    workingDirectory: { get: current => { assert.equal(current, session); return directory } },
+    sandboxPolicy: { resolve: input => input.session === session
+      ? { workspaceRoot, extraWritableRoots: ['/granted'] }
+      : { mode: input.mode } },
+    shell: {
+      resolve: request => { specs.push(request); return request },
+      run: async () => ({ exitCode: 128, stderr: { text: 'not a repository' } }),
+    },
+    connection: { requestRejection: () => undefined },
+    webServer: { register: definition => { route = definition } },
+  }
+  plugin.apply({ get: key => services[key] })
+  const read = async () => (await callHttp(route.handler, { action: 'get-summary', sessionId: 'cold-worktree' })).body
+  await read()
+  assert.equal(restores, 0)
+  assert.equal(specs[0].sandboxPolicy.workspaceRoot, original)
+  directory = checkout
+  for (workspaceRoot of [original, checkout]) {
+    await read()
+    assert.equal(specs.at(-1).workdir, checkout)
+    assert.deepEqual(specs.at(-1).sandboxPolicy, { workspaceRoot, extraWritableRoots: ['/granted'] })
+  }
+  const count = specs.length
+  workspaceRoot = undefined
+  assert.equal((await read()).code, 'SESSION_NOT_FOUND')
+  assert.equal(specs.length, count)
+  assert.equal(restores, 3)
+  assert.equal(released, 4)
+})
+
 test('AI 提交说明接口使用暂存内容、项目背景和会话模型；拒绝无效及过期结果', async () => {
   const dir = createRepo()
   const git = (...args) => execFileSync('git', args, { cwd: dir, encoding: 'utf8' })

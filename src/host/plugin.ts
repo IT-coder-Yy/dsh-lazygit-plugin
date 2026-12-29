@@ -82,6 +82,10 @@ interface SessionRegistryLike {
   get(sessionId: string): SessionLike | undefined
 }
 
+interface SessionControllerLike {
+  resolveAgent(sessionId: string): Promise<{ agent?: AgentLike; error?: unknown }>
+}
+
 interface WorkingDirectoryService {
   get(session: SessionLike): string
   defaultDirectory: string
@@ -187,15 +191,15 @@ function sessionWorkdir(exec: ToolExecutionContext | undefined, args: UnknownRec
 
 async function repositoryContextForSession(ctx: HostContext, sandboxPolicy: SandboxPolicyService | null, sessionId: string): Promise<{ workdir: string; policy: unknown } | null> {
   try {
+    const liveContext = (session: SessionLike) => {
+      const workdir = sessionWorkdir({ agent: { session } }, {}, ctx)
+      return workdir ? { workdir, policy: sandboxPolicy?.resolve({ session }) } : null
+    }
     const agents = ctx.get<AgentRegistryLike | null>('agents')
     const agent = agents && agents.get(sessionId)
     const session = agent?.session ?? ctx.get<SessionRegistryLike | null>('sessions')?.get(sessionId)
-    if (session) {
-      const workdir = sessionWorkdir({ agent: { session } }, {}, ctx)
-      if (!workdir) return null
-      return { workdir, policy: sandboxPolicy?.resolve({ session }) }
-    }
-    // Cold sessions need no Agent turn: observe their persisted header and policy.
+    if (session) return liveContext(session)
+    // A cold session normally needs only its persisted directory and mode.
     const query = ctx.get<SessionQueryLike | null>('sessionQuery')
     if (!query) return null
     const observation = await query.observeSession(sessionId)
@@ -203,9 +207,19 @@ async function repositoryContextForSession(ctx: HostContext, sandboxPolicy: Sand
       const workdir = observation.projections?.values.workingDirectory ?? observation.header.cwd
         ?? ctx.get<WorkingDirectoryService | undefined>('workingDirectory')?.defaultDirectory
       if (!workdir || !observation.projections) return null
+      // After a worktree change the host may keep the original writable root or
+      // follow the checkout. Ask it for the actual policy, including live grants.
+      if (workdir !== observation.header.cwd && sandboxPolicy) {
+        const controller = ctx.get<SessionControllerLike | undefined>('sessionController')
+        if (controller?.resolveAgent) {
+          const resolved = await controller.resolveAgent(sessionId)
+          if (resolved.error || !resolved.agent?.session) return null
+          return liveContext(resolved.agent.session)
+        }
+      }
       const mode = observation.projections.values.sandboxMode ?? undefined
       const policy = sandboxPolicy
-        // Changing directory does not expand the session's original sandbox boundary.
+        // Legacy hosts without a controller never gain access from a path alone.
         ? { ...sandboxPolicy.resolve({ mode }), ...(observation.header.cwd ? { workspaceRoot: observation.header.cwd } : {}), sessionId }
         : undefined
       return { workdir, policy }
