@@ -8,6 +8,13 @@ const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
 
+// Windows' bash.exe may launch WSL with a different filesystem. Use the POSIX
+// shell shipped with the same Git for Windows that created the test repository.
+const gitShell = process.platform === 'win32'
+  ? path.resolve(execFileSync('git', ['--exec-path'], { encoding: 'utf8' }).trim(), '../../../usr/bin/sh.exe')
+  : undefined
+const shellPath = gitShell && fs.existsSync(gitShell) ? gitShell : 'bash'
+
 /**
  * Minimal shell adapter with the Harness resolve-to-run shape.
  * @param {string} cwd Default working directory.
@@ -23,7 +30,7 @@ function makeShell(cwd) {
     }),
     run: async (spec) => {
       try {
-        const stdout = execFileSync('bash', ['-c', spec.command], {
+        const stdout = execFileSync(shellPath, ['-c', spec.command], {
           cwd: spec.workdir || cwd,
           encoding: 'utf8',
           maxBuffer: 4 * 1024 * 1024,
@@ -48,10 +55,12 @@ function makeShell(cwd) {
 
 /** Create a temporary Git repository with one initial commit and return its path. */
 function createRepo() {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gg-test-'))
+  // Match git rev-parse --show-toplevel on both Windows and POSIX.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gg-test-')).replaceAll(path.sep, '/')
   execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: dir })
   execFileSync('git', ['config', 'user.name', 'test'], { cwd: dir })
   execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: dir })
+  execFileSync('git', ['config', 'core.autocrlf', 'false'], { cwd: dir })
   fs.writeFileSync(path.join(dir, 'a.txt'), 'hello\n')
   execFileSync('git', ['add', 'a.txt'], { cwd: dir })
   execFileSync('git', ['commit', '-q', '-m', 'init'], { cwd: dir })

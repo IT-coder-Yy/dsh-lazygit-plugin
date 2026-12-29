@@ -49,7 +49,7 @@ test('按文件贮藏隔离其他暂存内容，保存说明、暂存版本与�
 
 test('包含未跟踪文件支持中文、空格、换行、通配符文件名，按文件 Diff 不扩大匹配范围', async t => {
   const f = fixture(t)
-  const unusual = '目录 [x]\n$(no-command).txt'
+  const unusual = process.platform === 'win32' ? "目录 [x] '$(no-command).txt" : '目录 [x]\n$(no-command).txt'
   f.write(unusual, 'new file\n'); f.write('other.txt', 'keep\n')
   ok(await f.service.createStash(f.request(), 'untracked', [unusual], true))
   assert.equal(fs.existsSync(path.join(f.dir, unusual)), false)
@@ -79,7 +79,9 @@ test('重命名连同原路径贮藏，删除、二进制和权限变更均可�
   f.write('gone.txt', 'gone\n'); f.write('binary.dat', Buffer.from([0, 1])); f.write('mode.sh', 'echo ok\n')
   f.git('add', '.'); f.git('commit', '-qm', 'base files')
   f.git('mv', 'a.txt', 'renamed.txt'); f.write('renamed.txt', 'renamed content\n')
-  fs.unlinkSync(path.join(f.dir, 'gone.txt')); f.write('binary.dat', Buffer.from([0, 2])); fs.chmodSync(path.join(f.dir, 'mode.sh'), 0o755)
+  fs.unlinkSync(path.join(f.dir, 'gone.txt')); f.write('binary.dat', Buffer.from([0, 2]))
+  if (process.platform === 'win32') f.git('update-index', '--chmod=+x', 'mode.sh')
+  else fs.chmodSync(path.join(f.dir, 'mode.sh'), 0o755)
   ok(await f.service.createStash(f.request(), 'rename', ['renamed.txt', 'gone.txt', 'binary.dat', 'mode.sh'], false))
   assert.equal(f.read('a.txt'), 'hello\n')
   assert.equal(fs.existsSync(path.join(f.dir, 'renamed.txt')), false)
@@ -258,15 +260,26 @@ test('按文件贮藏不受用户 Diff 前缀、颜色和空白校验配置影�
 test('按文件贮藏可以恢复符号链接且不修改链接目标', async t => {
   const f = fixture(t)
   f.write('target.txt', 'target original\n')
-  fs.symlinkSync('target.txt', path.join(f.dir, 'link.txt'))
+  const link = path.join(f.dir, 'link.txt')
+  // Git for Windows checks out mode 120000 as link text with core.symlinks=false.
+  const textLink = process.platform === 'win32'
+  const readLink = () => textLink ? f.read('link.txt') : fs.readlinkSync(link)
+  if (textLink) {
+    f.git('config', 'core.symlinks', 'false')
+    f.write('link.txt', 'target.txt')
+    const blob = f.git('hash-object', '-w', 'link.txt').trim()
+    f.git('update-index', '--add', '--cacheinfo', '120000,' + blob + ',link.txt')
+  } else fs.symlinkSync('target.txt', link)
   f.git('add', '.'); f.git('commit', '-qm', 'symlink base')
-  fs.unlinkSync(path.join(f.dir, 'link.txt'))
-  fs.symlinkSync('a.txt', path.join(f.dir, 'link.txt'))
+  fs.unlinkSync(link)
+  if (textLink) f.write('link.txt', 'a.txt')
+  else fs.symlinkSync('a.txt', link)
   ok(await f.service.createStash(f.request(), 'symlink', ['link.txt'], false))
-  assert.equal(fs.readlinkSync(path.join(f.dir, 'link.txt')), 'target.txt')
+  assert.equal(readLink(), 'target.txt')
   const stash = await f.stash()
+  assert.match(f.git('ls-tree', stash.hash, '--', 'link.txt'), /^120000 /)
   ok(await f.service.mutateStash(f.request(), 'pop-stash', stash.selector, stash.hash))
-  assert.equal(fs.readlinkSync(path.join(f.dir, 'link.txt')), 'a.txt')
+  assert.equal(readLink(), 'a.txt')
   assert.equal(f.read('target.txt'), 'target original\n')
   assert.equal(f.read('a.txt'), 'hello\n')
 })

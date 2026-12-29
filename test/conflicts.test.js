@@ -116,17 +116,22 @@ for (const kind of ['merge', 'rebase', 'cherry-pick']) test(kind + '：中止恢
 
 test('符号链接不能把编辑写入仓库外，Git 参数不接受选项注入', async () => {
   const f = fixture()
+  const target = fs.mkdtempSync(path.join(path.dirname(f.dir), 'gg-external-'))
   try {
     assert.equal((await f.call('start-operation', { kind: 'merge', target: '--abort', confirmRisk: true })).ok, false)
     await f.call('start-operation', { kind: 'merge', target: 'incoming', confirmRisk: true })
     const detail = (await f.call('get-conflict', { path: 'a.txt' })).data
-    const outside = path.join(f.dir, 'outside.txt')
+    const outside = path.join(target, 'outside.txt')
     fs.writeFileSync(outside, 'untouched')
-    fs.unlinkSync(path.join(f.dir, 'a.txt')); fs.symlinkSync(outside, path.join(f.dir, 'a.txt'))
+    const link = path.join(f.dir, 'a.txt')
+    fs.unlinkSync(link)
+    // An NTFS junction exercises the link check without administrator privileges.
+    if (process.platform === 'win32') fs.symlinkSync(target, link, 'junction')
+    else fs.symlinkSync(outside, link)
     const save = await f.call('save-conflict', { path: 'a.txt', token: detail.token, content: 'bad' })
     assert.equal(save.ok, false); assert.match(save.message, /符号链接/)
     assert.equal(fs.readFileSync(outside, 'utf8'), 'untouched')
-  } finally { cleanup(f.dir) }
+  } finally { cleanup(f.dir); cleanup(target) }
 })
 
 test('Rebase 连续两轮冲突不会被误报完成', async () => {
@@ -275,14 +280,16 @@ test('变更列表保留中文、引号、箭头和重命名路径', async () =>
     assert.equal(summary.data.files[0].path, '中文 name [1].txt')
     assert.equal(summary.data.files[0].indexStatus + summary.data.files[0].workTreeStatus, 'UU')
     f.git('merge', '--abort')
-    const renamed = '新文件 "quoted" -> target.txt'
+    // Windows reserves " and > in filenames.
+    const renamed = process.platform === 'win32' ? "新文件 'quoted' → target.txt" : '新文件 "quoted" -> target.txt'
+    const untracked = process.platform === 'win32' ? 'new → literal.txt' : 'new -> literal.txt'
     f.git('mv', '中文 name [1].txt', renamed)
-    fs.writeFileSync(path.join(f.dir, 'new -> literal.txt'), 'untracked')
+    fs.writeFileSync(path.join(f.dir, untracked), 'untracked')
     summary = await f.repository.getSummary(f.dir)
     assert.equal(summary.ok, true)
     const rename = summary.data.files.find(file => file.indexStatus === 'R')
     assert.equal(rename.path, renamed)
     assert.equal(rename.originalPath, '中文 name [1].txt')
-    assert.ok(summary.data.files.some(file => file.path === 'new -> literal.txt' && file.originalPath === undefined))
+    assert.ok(summary.data.files.some(file => file.path === untracked && file.originalPath === undefined))
   } finally { cleanup(f.dir) }
 })
