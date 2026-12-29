@@ -26,12 +26,49 @@ jobs:
       - run: npm pack --dry-run --ignore-scripts
 
   dsh-compatibility:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        dsh-version: [0.2.0-rc.1, 0.2.0-rc.2, 0.2.1-alpha.1, 0.2.1-alpha.2, 0.2.1-alpha.3, 0.2.1-alpha.4, 0.2.1-alpha.5, 0.2.1-rc.1, 0.2.1-rc.2, 0.2.1-rc.3, 0.2.1-rc.4, 0.2.1-rc.5, 0.2.2-alpha.2, 0.2.2-alpha.3, 0.2.2-rc.1]
+        os: [ubuntu-latest]
+        dsh-version:
+          - 0.2.0-rc.1
+          - 0.2.0-rc.2
+          - 0.2.1-alpha.1
+          - 0.2.1-alpha.2
+          - 0.2.1-alpha.3
+          - 0.2.1-alpha.4
+          - 0.2.1-alpha.5
+          - 0.2.1-rc.1
+          - 0.2.1-rc.2
+          - 0.2.1-rc.3
+          - 0.2.1-rc.4
+          - 0.2.1-rc.5
+          - 0.2.2-alpha.2
+          - 0.2.2-alpha.3
+          - 0.2.2-rc.1
+          - 0.2.2-rc.2
+          - 0.2.2-rc.3
+          - 0.2.2-rc.4
+          - 0.2.2-rc.5
+          - 0.2.3-alpha.1
+          - 0.2.3-alpha.2
+          - 0.2.3-alpha.3
+          - 0.2.3-alpha.4
+          - 0.3.0-alpha.1
+          - 0.3.0-rc.1
+          - 0.3.0-rc.2
+          - 0.3.0-rc.3
+          - 0.3.0-rc.4
+          - 0.3.0-rc.5
+          - 0.4.0-alpha.1
+          - 0.4.0-alpha.2
+          - 0.4.0-alpha.3
+          - 0.4.0-rc.1
+        include:
+          - os: windows-latest
+            dsh-version: 0.4.0-rc.1
     env:
       DSH_VERSION: ${{ matrix.dsh-version }}
     steps:
@@ -41,14 +78,34 @@ jobs:
           node-version: 24.x
       - run: npm ci --include=dev
       - run: npm run build
+      - name: Enable real browser checks for DSH 0.3 and 0.4
+        if: runner.os == 'Linux' && (startsWith(matrix.dsh-version, '0.3.') || startsWith(matrix.dsh-version, '0.4.'))
+        run: |
+          npm install --prefix "$RUNNER_TEMP/browser" --ignore-scripts --no-audit --no-fund playwright-core@1.66.1
+          chrome="$(command -v google-chrome)"
+          echo "DSH_BROWSER_DIR=$RUNNER_TEMP/browser" >> "$GITHUB_ENV"
+          echo "DSH_BROWSER_EXECUTABLE=$chrome" >> "$GITHUB_ENV"
       - name: Check DSH compatibility
+        shell: bash
         env:
           DSH_INSTALL_DIR: ${{ runner.temp }}/dsh-compat
         run: |
-          # Keep this historical alpha on its original Cordis dependency versions.
+          # Keep dependency overrides local to the two affected test installations.
           if [ "$DSH_VERSION" = "0.2.2-alpha.2" ]; then
             mkdir -p "$DSH_INSTALL_DIR"
             cp .github/fixtures/dsh-0.2.2-alpha.2.json "$DSH_INSTALL_DIR/package.json"
+          elif [ "$DSH_VERSION" = "0.2.3-alpha.1" ]; then
+            # The original loader lacks EntryValidationError. Its peers must match.
+            mkdir -p "$DSH_INSTALL_DIR"
+            (
+              cd "$DSH_INSTALL_DIR"
+              npm init -y >/dev/null
+              npm pkg set 'overrides.@deepseek-ai/cordis=4.2.1' \
+                'overrides.@deepseek-ai/cordis-plugin-loader=1.2.1' \
+                'overrides.@deepseek-ai/cordis-plugin-include=1.2.1' \
+                'overrides.@deepseek-ai/cordis-plugin-group=1.2.1' \
+                'overrides.@deepseek-ai/cordis-plugin-timer=1.3.1'
+            )
           fi
-          npm install --prefix "$DSH_INSTALL_DIR" --no-audit --no-fund "@deepseek-ai/dsh@$DSH_VERSION"
+          npm install --prefix "$DSH_INSTALL_DIR" --ignore-scripts --no-audit --no-fund "@deepseek-ai/dsh@$DSH_VERSION"
           npm run test:dsh
