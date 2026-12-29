@@ -71,10 +71,10 @@ test('Client 与 Host 共用唯一 Action 数据契约', () => {
   }
 })
 
-function callHttp(handler, body, extraHeaders = {}) {
-  return new Promise((resolve) => {
+function callHttp(handler, body, extraHeaders = {}, { method = 'POST', peer } = {}) {
+  return new Promise((resolve, reject) => {
     const req = new EventEmitter()
-    req.method = 'POST'
+    req.method = method
     req.headers = { 'content-type': 'application/json', ...extraHeaders }
     req.destroy = () => req.emit('error', new Error('destroyed'))
     const res = {
@@ -82,7 +82,7 @@ function callHttp(handler, body, extraHeaders = {}) {
       writeHead(status) { this.status = status },
       end(text) { resolve({ status: this.status, body: JSON.parse(text) }) },
     }
-    handler(req, res)
+    handler(req, res, peer).catch(reject)
     queueMicrotask(() => {
       req.emit('data', Buffer.from(JSON.stringify(body)))
       req.emit('end')
@@ -509,11 +509,44 @@ test('Web 操作复用 DSH Connection 认证，拒绝未登录与不可信来源
   }
 })
 
-test('认证服务缺失时 Web 操作失败关闭', async () => {
+function webRoute(connection) {
   let route
-  plugin.apply({ get: (key) => key === 'webServer' ? { register(definition) { route = definition } } : null })
-  const response = await callHttp(route.handler, { action: 'state', sessionId: 'test' })
-  assert.strictEqual(response.status, 503)
+  const services = { webServer: { register(definition) { route = definition } }, connection }
+  plugin.apply({ get: key => services[key] })
+  return route
+}
+
+test('新版 WebServer 只信任宿主传入的 owner 身份，保留请求限制', async () => {
+  const route = webRoute({ admit() { assert.fail('WebServer 已完成认证') } })
+  assert.strictEqual(route.auth, 'required')
+  const peer = { principal: { kind: 'owner' } }
+  const body = { action: 'state', sessionId: 'web-owner' }
+  const response = await callHttp(route.handler, body, {}, { peer })
+  assert.strictEqual(response.status, 200)
+  assert.strictEqual(response.body.ok, true)
+  assert.strictEqual((await callHttp(route.handler, body, {}, { peer, method: 'GET' })).status, 405)
+  assert.strictEqual((await callHttp(route.handler, body, { 'sec-fetch-site': 'cross-site' }, { peer })).status, 403)
+  assert.strictEqual((await callHttp(route.handler, body, { 'content-type': 'text/plain' }, { peer })).status, 415)
+})
+
+test('无身份、身份不完整和非 owner 请求不能通过正文声明授权', async () => {
+  const route = webRoute({})
+  const body = { action: 'stage-all', sessionId: 'untrusted', operationId: 'denied', peer: { principal: { kind: 'owner' } } }
+  for (const [peer, expected] of [[undefined, 401], [{}, 403], [{ principal: { kind: 'guest' } }, 403]]) {
+    const response = await callHttp(route.handler, body, {}, { peer })
+    assert.strictEqual(response.status, expected)
+    assert.strictEqual(response.body.ok, false)
+  }
+})
+
+test('认证服务缺失或校验抛错时拒绝请求，不泄露认证错误详情', async () => {
+  for (const connection of [null, { requestRejection() { throw new Error('private failure') } }]) {
+    const route = webRoute(connection)
+    const response = await callHttp(route.handler, { action: 'state', sessionId: 'test' })
+    assert.strictEqual(response.status, 503)
+    assert.strictEqual(response.body.ok, false)
+    assert.doesNotMatch(response.body.error, /private failure/)
+  }
 })
 
 for (const current of [undefined, '/tmp/current-worktree']) test(`已加载会话使用${current ? '新版当前目录' : '旧版创建目录'}并保留沙箱边界`, async () => {

@@ -6,16 +6,21 @@ import type { StoredProposal } from './proposal-service'
 
 type UnknownRecord = Record<string, unknown>
 
+interface WebPeer {
+  readonly principal: { readonly kind: string }
+}
+
 export interface WebServerService {
   register(definition: {
     kind: 'prefix'
     path: string
-    handler(req: IncomingMessage, res: ServerResponse): Promise<void>
+    auth: 'required'
+    handler(req: IncomingMessage, res: ServerResponse, peer?: WebPeer): Promise<void>
   }): unknown
 }
 
 export interface ConnectionService {
-  requestRejection(request: IncomingMessage): 401 | 403 | undefined
+  requestRejection?(request: IncomingMessage): 401 | 403 | undefined
 }
 
 interface ProposalVerification {
@@ -374,16 +379,31 @@ async function dispatchProposalAction(
   return { status: 400, data: { ok: false, error: 'unknown action: ' + action } }
 }
 
+const AUTH_ERRORS = { 401: 'unauthorized', 403: 'forbidden', 503: 'connection service unavailable' }
+
+function webRejection(connection: ConnectionService | null, req: IncomingMessage, peer?: WebPeer): keyof typeof AUTH_ERRORS | undefined {
+  if (!connection) return 503
+  // New WebServers authenticate before dispatch. Only the owner can operate on local repositories.
+  if (peer !== undefined && peer?.principal?.kind !== 'owner') return 403
+  try {
+    // Legacy WebServers pass only req/res and rely on Connection for credentials and origin checks.
+    if (typeof connection.requestRejection === 'function') return connection.requestRejection(req)
+    return peer ? undefined : 401
+  } catch {
+    return 503
+  }
+}
+
 /** Register the Client-to-Host POST dispatcher with a 1 MiB body limit. */
 export function registerLazyGitActions(webServer: WebServerService | null, dependencies: LazyGitActionDependencies, connection: ConnectionService | null): unknown {
   if (!webServer) return undefined
   return webServer.register({
     kind: 'prefix',
     path: '/lazygit',
-    handler: async (req, res) => {
-      if (!connection) { sendJson(res, 503, { ok: false, error: 'connection service unavailable' }); return }
-      const rejection = connection.requestRejection(req)
-      if (rejection !== undefined) { sendJson(res, rejection, { ok: false, error: rejection === 401 ? 'unauthorized' : 'forbidden' }); return }
+    auth: 'required',
+    handler: async (req, res, peer) => {
+      const rejection = webRejection(connection, req, peer)
+      if (rejection !== undefined) { sendJson(res, rejection, { ok: false, error: AUTH_ERRORS[rejection] }); return }
       if (req.method !== 'POST') { sendJson(res, 405, { ok: false, error: 'method not allowed' }); return }
       if (req.headers?.['sec-fetch-site'] === 'cross-site') { sendJson(res, 403, { ok: false, error: 'cross-site request denied' }); return }
       const contentType = req.headers?.['content-type']
