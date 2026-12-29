@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { cpSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { cpSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
@@ -16,7 +16,7 @@ if (process.env.DSH_VERSION) assert.equal(version, process.env.DSH_VERSION)
 const requireDsh = createRequire(anchor)
 const load = name => import(pathToFileURL(requireDsh.resolve(name)).href)
 const project = resolve(dirname(fileURLToPath(import.meta.url)), '..')
-const root = mkdtempSync(join(tmpdir(), 'lazygit-dsh-compat-'))
+const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'lazygit-dsh-compat-')))
 const repo = join(root, 'repo')
 mkdirSync(repo)
 // Do not inherit the caller's hooks, signing keys or process-local Git overrides.
