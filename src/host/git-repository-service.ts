@@ -246,7 +246,10 @@ export class GitRepositoryService {
     // Both Shell generations accept stdin. Avoid shell expansion and command
     // length limits even for a full conflict file, without bypassing the sandbox.
     const node = this.quote(process.execPath)
-    const command = (isPowerShell(this.shell) ? '& ' : '') + node + ' -'
+    const pwsh = isPowerShell(this.shell)
+    const desktop = pwsh && process.platform === 'win32' && !!process.versions.electron
+    // Pipe Electron's output so PowerShell waits for the Windows GUI process to finish.
+    const command = (pwsh ? '& ' : '') + node + ' -' + (desktop ? ' | Out-String -Stream' : '')
     if (!input) return { command, stdin: script }
     const encoded = Buffer.from(JSON.stringify(input)).toString('base64')
     return { command, stdin: `const input = JSON.parse(Buffer.from('${encoded}', 'base64').toString());\n${script}` }
