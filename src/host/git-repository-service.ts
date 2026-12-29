@@ -732,7 +732,8 @@ export class GitRepositoryService {
     if (!state.ok) return state
     if (!state.data.rebaseInProgress) return errorResult('STATE_CONFLICT', '当前没有正在进行的 Rebase', undefined, 'NO_REBASE_IN_PROGRESS')
     if (state.data.conflictCount > 0) return errorResult('STATE_CONFLICT', '仍有冲突文件，请解决并暂存后再继续', undefined, 'CONFLICTS_PRESENT')
-    return this.mutateSync(request, 'git -c core.editor=true rebase --continue', '继续 Rebase 失败')
+    const editor = this.isWindowsWorkspace(request.sandboxPolicy) ? ':' : 'true'
+    return this.mutateSync(request, `git -c core.editor=${editor} rebase --continue`, '继续 Rebase 失败')
   }
 
   async abortRebase(request: MutationRequest, confirmRisk: boolean): Promise<ActionResult<SyncState>> {
