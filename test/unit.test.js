@@ -526,6 +526,54 @@ function mockWindows(t) {
   return runtime
 }
 
+test('Windows 仅在 Git 尚未连接时尝试一次本地传输，保留原权限和真实失败结果', async t => {
+  const runtime = mockWindows(t)
+  const fatal = '\nfatal: Could not read from remote repository.'
+  const calls = []
+  let original, reply
+  const shell = {
+    program: { dialect: 'pwsh' }, resolve: spec => spec,
+    run: async spec => { calls.push(spec); return spec.stdin ? reply : original },
+  }
+  const repo = new helpers.GitRepositoryService(shell)
+  const run = (command, mode = workspace) => {
+    calls.length = 0
+    return repo.run('repo', command, 10000, 100000, undefined, mode)
+  }
+  for (const [command, error, remote] of [
+    ["git fetch 'zeta/team'", msysInit, 'zeta/team'], ['git pull --ff-only', signalPipe, ''],
+    ["git 'push' '-u' 'origin' 'main'", signalPipe, 'origin'], ['git push', msysInit, ''],
+  ]) {
+    original = { exitCode: 1, stderr: { text: error + fatal } }
+    const outcome = { exitCode: 1, stderr: { text: 'non-fast-forward' } }
+    reply = { exitCode: 0, stdout: { text: JSON.stringify(outcome) } }
+    assert.deepStrictEqual(await run(command), outcome)
+    assert.strictEqual(calls.length, 2)
+    assert.strictEqual(calls[1].sandboxPolicy, workspace)
+    const input = JSON.parse(Buffer.from(calls[1].stdin.match(/Buffer.from\('([^']+)'/)[1], 'base64'))
+    assert.deepStrictEqual(input, { args: parseCommand(command).args.slice(1), remote })
+  }
+  reply = { exitCode: 0, stdout: { text: '' } }
+  assert.strictEqual(await run('git push'), original)
+  assert.strictEqual(calls.length, 2)
+  for (const [command, overrides = {}, mode] of [
+    ['git push', { timedOut: true }], ['git push', { aborted: true }],
+    ['git push', { stdout: { text: 'already pushed' } }],
+    ['git push', { stderr: { text: 'remote: ' + signalPipe + fatal } }],
+    ['git push', { stderr: { text: signalPipe + fatal + '\nTo second-remote' } }],
+    ['git push', { stderr: { text: signalPipe + '\nerror: failed to push some refs' } }],
+    ['git push --force origin main'], ['git fetch --all'], ['git stash push'],
+    ['git push', {}, { mode: 'read-only' }], ['git push', {}, { mode: 'danger-full-access' }],
+  ]) {
+    original = { exitCode: 128, stderr: { text: signalPipe + fatal }, ...overrides }
+    assert.strictEqual(await run(command, mode), original)
+    assert.strictEqual(calls.length, 1, command)
+  }
+  runtime.platform = 'linux'
+  assert.strictEqual(await run('git push'), original)
+  assert.strictEqual(calls.length, 1)
+})
+
 test('工作台 fetch 遇到 Windows 信号管道故障时保留原错误和手动分析记录', async t => {
   mockWindows(t)
   const sessionId = 'signal-pipe-fetch'
