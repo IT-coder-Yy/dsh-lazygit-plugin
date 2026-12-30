@@ -56,6 +56,11 @@ try {
   const cookie = login.headers.getSetCookie().map(value => value.split(';')[0]).join('; ')
   assert.ok(cookie, 'DSH 应颁发浏览器认证 cookie')
   assert.equal((await fetch(base + 'lazygit', { method: 'POST' })).status, 401)
+  const fontUrl = base + 'lazygit/fonts/Yozai-Regular.ttf'
+  assert.equal((await fetch(fontUrl, { method: 'HEAD' })).status, 401)
+  const font = await fetch(fontUrl, { method: 'HEAD', headers: { cookie } })
+  assert.equal(font.status, 200)
+  assert.equal(font.headers.get('content-type'), 'font/ttf')
   const post = async body => {
     const response = await fetch(base + 'lazygit', {
       method: 'POST', headers: { 'Content-Type': 'application/json', cookie },

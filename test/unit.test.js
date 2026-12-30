@@ -8,6 +8,7 @@ const assert = require('node:assert')
 const { EventEmitter } = require('node:events')
 const { existsSync, readFileSync } = require('node:fs')
 const { join } = require('node:path')
+const { Writable } = require('node:stream')
 const plugin = require('../lib')
 const { helpers } = plugin
 
@@ -507,6 +508,39 @@ test('Web 操作复用 DSH Connection 认证，拒绝未登录与不可信来源
     assert.strictEqual(response.body.ok, false)
     assert.strictEqual(checked, 1)
   }
+})
+
+test('字体只从固定路径提供，保留 DSH 认证和跨站检查，不进入 Git 操作', async () => {
+  let route
+  const services = {
+    webServer: { register(definition) { route = definition } },
+    connection: { requestRejection: req => req.headers.cookie ? undefined : 401 },
+    tools: { register() {} },
+  }
+  plugin.apply({ get: key => services[key] })
+  const path = '/lazygit/fonts/Yozai-Regular.ttf'
+  async function request(url, method = 'GET', headers = {}) {
+    const chunks = []
+    const response = new Writable({ write(chunk, _, done) { chunks.push(chunk); done() } })
+    response.writeHead = (status, fields) => { response.status = status; response.headers = fields }
+    await route.handler({ method, url, headers: { cookie: 'session', ...headers } }, response)
+    return { status: response.status, headers: response.headers, body: Buffer.concat(chunks) }
+  }
+  assert.strictEqual((await request(path, 'GET', { cookie: '' })).status, 401)
+  assert.strictEqual((await request(path, 'GET', { 'sec-fetch-site': 'cross-site' })).status, 403)
+  assert.strictEqual((await request(path, 'POST')).status, 405)
+  assert.strictEqual((await request('/lazygit')).status, 405)
+  assert.strictEqual((await request('/lazygit/fonts/OFL.txt')).status, 405)
+  const head = await request(path, 'HEAD')
+  assert.strictEqual(head.status, 200)
+  assert.strictEqual(head.body.length, 0)
+  const font = await request(path)
+  assert.strictEqual(font.status, 200)
+  assert.deepStrictEqual(font.headers, head.headers)
+  assert.strictEqual(font.headers['Content-Type'], 'font/ttf')
+  assert.strictEqual(font.headers['Content-Length'], font.body.length)
+  assert.match(font.headers['Cache-Control'], /private, max-age=\d+/)
+  assert.ok(font.body.equals(readFileSync(join(__dirname, '../assets/fonts/Yozai-Regular.ttf'))))
 })
 
 test('认证服务缺失时 Web 操作失败关闭', async () => {
