@@ -685,8 +685,9 @@ function stashHarness(rpc, componentName = 'GitStashesTab') {
   return {
     setLanguage: testing.setLanguage,
     requests, props,
-    async render() {
+    async render(child) {
       cursor = 0; tree = component(props)
+      if (child) tree = child.args[0](child.args[1])
       while (pending.length) pending.shift()()
       await new Promise(resolve => setImmediate(resolve))
     },
@@ -698,16 +699,18 @@ function stashHarness(rpc, componentName = 'GitStashesTab') {
 
 for (const component of ['GitMergeTab', 'GitConflictsTab', 'GitStashesTab', 'GitCommitActions']) {
   test(`${component} 切换语言只翻译提示，多行诊断单独用代码显示`, async () => {
-    const diagnostics = '变更\n\t  fatal: 中文.txt'
+    const diagnostics = '  变更\n\t  fatal: 中文.txt  \n'
     const ui = stashHarness(() => ({ ok: false, message: 'Git 操作失败', diagnostics }), component)
     const previous = global.window
     global.window = { addEventListener() {}, removeEventListener() {} }
     ui.props.onDirty = () => {}
     try {
       await ui.render()
-      ui.setLanguage('en'); await ui.render()
-      assert.ok(ui.nodes().some(node => node.args[0] !== 'code' && node.args[2] === 'Git operation failed'))
-      assert.ok(ui.nodes().some(node => node.args[0] === 'code' && node.args[2] === diagnostics))
+      for (const [language, message] of [['zh-CN', 'Git 操作失败'], ['en', 'Git operation failed']]) {
+        ui.setLanguage(language); await ui.render()
+        assert.ok(ui.nodes().some(node => node.args[0] !== 'code' && node.args[2] === message))
+        assert.ok(ui.nodes().some(node => node.args[0] === 'code' && node.args[2] === diagnostics))
+      }
     } finally { ui.cleanup(); if (previous === undefined) delete global.window; else global.window = previous }
   })
 }
@@ -789,6 +792,28 @@ test('24px 语言控件位于标题栏关闭按钮左侧，切换保留当前页
     assert.ok(ui.nodes().some(node => node.args[2] === '暂存文件'))
     const source = require('node:fs').readFileSync(require('node:path').join(__dirname, '../src/client/index.ts'), 'utf8')
     assert.match(source, /\.gg-language \{[^}]*height: 24px/)
+  } finally { ui.cleanup() }
+})
+
+for (const upstream of ['', 'origin/main']) test(`同步页上游分支区分占位提示和真实分支（${upstream || '未设置'}）`, async t => {
+  const responses = {
+    state: { proposal: null },
+    'get-sync-state': { data: { branch: 'main', upstream, remotes: ['origin'], ahead: 0, behind: 0, conflictCount: 0 } },
+    'get-branches': { data: { branches: [], remotes: [] } },
+  }
+  t.mock.method(global, 'fetch', async (_url, { body }) => ({ json: async () => ({ ok: true, ...responses[JSON.parse(body).action] }) }))
+  const ui = stashHarness(() => {}, 'GitWorkbenchPanel')
+  ui.props.intervalFn = () => () => {}
+  try {
+    await ui.render()
+    ui.button('同步').args[1].onClick(); await ui.render()
+    const tab = ui.nodes().find(node => typeof node.args[0] === 'function' && node.args[1]?.onCommand)
+    await ui.render(tab)
+    for (const [language, placeholder] of [['zh-CN', '未设置'], ['en', 'Not set']]) {
+      ui.setLanguage(language); await ui.render(tab)
+      const value = ui.nodes().find(node => node.args[1]?.className === 'gg-sync-value' && node.args[2] === (upstream || placeholder))
+      assert.equal(value?.args[0], upstream ? 'code' : 'span')
+    }
   } finally { ui.cleanup() }
 })
 
@@ -935,6 +960,32 @@ for (const [status, result, tag, text] of [
   try {
     await ui.render(); await ui.render()
     assert.equal(ui.nodes().find(node => node.args[2] === text)?.args[0], tag)
+  } finally { ui.cleanup() }
+})
+
+const retryMessage = '该提议执行失败；如需重试，请创建新的提议'
+for (const [scenario, status, output, showHint] of [
+  ['重新打开', 'failed', {}, true],
+  ['仅有重试提示', 'pending', {}, true],
+  ['提示与 Git 输出并存', 'pending', { stdout: ' M src/app.ts\n' }, true],
+  ['错误与 Git 原文相同', 'pending', { stderr: retryMessage }, false],
+]) test(`建议失败后区分重试提示和 Git 原文（${scenario}）`, async t => {
+  const proposal = { proposalId: 'failed-feedback', status, command: 'git status' }
+  t.mock.method(global, 'fetch', async (_url, { body }) => ({
+    json: async () => JSON.parse(body).action === 'execute' ? { ok: false, error: retryMessage, ...output } : { ok: true, proposal },
+  }))
+  const ui = stashHarness(() => {}, 'GitDock')
+  ui.props.onFailure = () => {}
+  try {
+    await ui.render(); await ui.render()
+    if (status === 'pending') { ui.button('直接执行').args[1].onClick(); await ui.render() }
+    for (const [language, hint] of [['zh-CN', retryMessage], ['en', 'This proposal failed. Create a new proposal to retry.']]) {
+      ui.setLanguage(language); await ui.render()
+      const nodes = ui.nodes()
+      assert.ok(nodes.some(node => node.args[0] === 'code' && node.args[2] === proposal.command))
+      assert.equal(nodes.some(node => ['div', 'span'].includes(node.args[0]) && node.args[2] === hint), showHint)
+      assert.deepEqual(nodes.filter(node => node.args[0] === 'pre').map(node => node.args[2]), Object.values(output))
+    }
   } finally { ui.cleanup() }
 })
 
