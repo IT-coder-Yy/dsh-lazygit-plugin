@@ -193,7 +193,7 @@ interface SyncTabProps extends RepositoryTabProps {}
         .gg-pre { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 11.5px; background: rgba(127,127,127,.1); border-radius: 6px; padding: 8px; overflow-x: auto; white-space: pre-wrap; word-break: break-all; margin: 4px 0; }
         .gg-ok { color: #0a7d33; font-weight: 600; }
         .gg-fail { color: #c62828; font-weight: 600; }
-        .gg-workbench { position: relative; box-sizing: border-box; width: 100%; height: 100%; min-height: 0; min-width: 0; display: flex; flex-direction: column; border-left: 1px solid rgba(174,180,184,.75); color: #e9ecef; background: #202224; box-shadow: none; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+        .gg-workbench { position: relative; box-sizing: border-box; width: 100%; height: 100%; min-height: 0; min-width: 0; display: flex; flex-direction: column; border-left: 1px solid rgba(174,180,184,.75); color: #e9ecef; background: #202224; box-shadow: none; }
         .gg-workbench-head { box-sizing: border-box; display: flex; min-height: 75px; flex: none; align-items: center; gap: 8px; padding: 14px 12px 12px; border-bottom: 1px solid #aeb4b8; }
         .gg-workbench-title { font-size: 14px; line-height: 20px; font-weight: 500; color: #f4f4f4; }
         .gg-workbench-close { display: grid; width: 28px; height: 28px; margin-left: auto; place-items: center; border: 0; border-radius: 999px; padding: 0; background: transparent; color: var(--dsw-alias-label-secondary, inherit); }
@@ -338,7 +338,16 @@ interface SyncTabProps extends RepositoryTabProps {}
           .gg-diff { min-height: 0; }
         }
 
-        /* Shared by the workbench and the composer entry, which lives outside it. */
+        @font-face {
+          font-family: "LazyGit Yozai";
+          src: local("Yozai-Regular"), local("Yozai"), local("悠哉字体"), url("lazygit/fonts/Yozai-Regular.ttf") format("truetype");
+          font-display: swap;
+        }
+        /* The composer button and native tab title live outside the workbench. */
+        .gg-workbench, .gg-dock, .gg-workbench-action.gg-btn, .gg-workbench-tab-title {
+          --gg-font-family: "LazyGit Yozai", var(--dsw-font-family, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif);
+          font-family: var(--gg-font-family);
+        }
         .gg-workbench, .gg-dock, .gg-workbench-action {
           --gg-bg: var(--dsw-alias-bg-base, #f7f7f8);
           --gg-surface: var(--dsw-alias-bg-layer-1, #fff);
@@ -383,7 +392,6 @@ interface SyncTabProps extends RepositoryTabProps {}
           color: var(--gg-text);
           background: var(--gg-bg);
           box-shadow: var(--dsw-shadow-lv1, -12px 0 32px rgba(0, 0, 0, .12));
-          font-family: var(--dsw-font-family, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif);
           font-size: 13px;
           line-height: 1.5;
           color-scheme: inherit;
@@ -393,6 +401,11 @@ interface SyncTabProps extends RepositoryTabProps {}
         .gg-command-code, .gg-review, .gg-diff-code, .gg-stepcode {
           font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
         }
+        .gg-tab,
+        .gg-workbench pre:is(.gg-commit-message, .gg-workbench-error, .gg-idletext) {
+          font-family: inherit;
+        }
+        .gg-review .gg-idletext, .gg-diff-placeholder { font-family: var(--gg-font-family); color: var(--gg-text-secondary); }
         .gg-workbench ::selection, .gg-dock ::selection { color: var(--gg-text); background: color-mix(in srgb, var(--gg-accent) 20%, transparent); }
         .gg-workbench ::-webkit-scrollbar { width: 9px; height: 9px; }
         .gg-workbench ::-webkit-scrollbar-track { background: transparent; }
@@ -457,7 +470,7 @@ interface SyncTabProps extends RepositoryTabProps {}
         .gg-tab-panel { min-height: 0; }
         .gg-workbench-body.gg-with-chat { display: flex; flex-direction: column; overflow: hidden; }
         .gg-with-chat > .gg-tab-panel { flex: 1; display: flex; flex-direction: column; overflow: hidden; }
-        .gg-side-chat { height: 62%; min-height: 220px; max-height: 85%; flex: none; display: flex; flex-direction: column; overflow: auto; resize: vertical; border-bottom: 1px solid var(--gg-border); font-family: var(--dsw-font-family, sans-serif); }
+        .gg-side-chat { height: 62%; min-height: 220px; max-height: 85%; flex: none; display: flex; flex-direction: column; overflow: auto; resize: vertical; border-bottom: 1px solid var(--gg-border); --dsw-font-family: var(--gg-font-family); }
         .gg-side-chat[hidden] { display: none; }
         .gg-chat-toggle { align-self: flex-start; flex: none; margin-bottom: 8px; }
         .gg-side-chat > :last-child { min-height: 0; flex: 1; }
@@ -466,7 +479,7 @@ interface SyncTabProps extends RepositoryTabProps {}
         .gg-tab-toolbar { min-height: 34px; gap: 8px; }
         .gg-tab-toolbar > .gg-idletext:first-child, .gg-repository-identity { margin-right: auto; }
         .gg-section-heading { margin-right: auto; color: var(--gg-text); font-size: 14px; line-height: 22px; font-weight: 680; letter-spacing: -.01em; }
-        .gg-section-count { display: inline-grid; min-width: 21px; height: 21px; margin-left: 7px; place-items: center; border-radius: 5px; padding: 0 6px; color: var(--gg-text-secondary); background: var(--gg-surface-inset); box-shadow: inset 0 1px 1px #00000008; font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 11px; line-height: 21px; font-weight: 500; }
+        .gg-section-count { display: inline-grid; min-width: 21px; height: 21px; margin-left: 7px; place-items: center; border-radius: 5px; padding: 0 6px; color: var(--gg-text-secondary); background: var(--gg-surface-inset); box-shadow: inset 0 1px 1px #00000008; font-size: 11px; line-height: 21px; font-weight: 500; }
         .gg-repository-identity { display: flex; min-width: 0; align-items: center; gap: 8px; padding: 2px 0; }
         .gg-repository-name { min-width: 0; overflow: hidden; color: var(--gg-text); font-size: 16px; line-height: 24px; font-weight: 680; letter-spacing: -.015em; text-overflow: ellipsis; white-space: nowrap; }
         .gg-repository-arrow { flex: none; color: var(--gg-text-caption); font-size: 13px; }
@@ -629,7 +642,7 @@ interface SyncTabProps extends RepositoryTabProps {}
 
         .gg-head { color: var(--gg-text); font-size: 13px; line-height: 22px; font-weight: 500; margin-bottom: 12px; flex-wrap: wrap; }
         .gg-step { align-items: stretch; gap: 9px; border: 1px solid var(--gg-border); border-radius: 8px; padding: 9px 11px; background: var(--gg-surface-inset); box-shadow: inset 0 1px 2px #00000008; }
-        .gg-stepnum { align-self: baseline; padding-top: 2px; font: 11px/20px ui-monospace, monospace; color: var(--gg-text-muted); }
+        .gg-stepnum { align-self: baseline; padding-top: 2px; font-size: 11px; line-height: 20px; color: var(--gg-text-muted); }
         .gg-stepcode { min-width: 0; color: var(--gg-text-secondary); background: var(--gg-surface-inset); }
         .gg-step > .gg-stepcode { flex: 1; padding: 0; border-radius: 0; background: transparent; line-height: 22px; }
         .gg-dock-full > .gg-actions { margin-top: 14px; }
@@ -1216,7 +1229,7 @@ interface SyncTabProps extends RepositoryTabProps {}
               : selected && reviewMode === 'review'
               ? React.createElement('div', { className: 'gg-review' }, renderReviewSurface(diff))
               : React.createElement('pre', { className: 'gg-pre gg-diff-code' },
-                renderRawDiffSurface(selected ? diff : t('尚未选择文件。')),
+                selected ? renderRawDiffSurface(diff) : React.createElement('span', { className: 'gg-diff-placeholder' }, t('尚未选择文件。')),
               ),
           ),
         ) : renderLoadingState(t('正在读取仓库状态')),
@@ -1660,7 +1673,7 @@ interface SyncTabProps extends RepositoryTabProps {}
             commitDiff ? React.createElement(React.Fragment, null,
               commitDiff.truncated ? React.createElement('div', { className: 'gg-riskline' }, t('Diff 过长，已截断为前 300,000 个字符。')) : null,
               React.createElement('pre', { className: 'gg-pre gg-diff-code gg-commit-diff' },
-                renderRawDiffSurface(String(commitDiff.diff || t('没有可显示的差异。'))),
+                commitDiff.diff ? renderRawDiffSurface(commitDiff.diff) : React.createElement('span', { className: 'gg-diff-placeholder' }, t('没有可显示的差异。')),
               ),
             ) : null,
           ) : null,
