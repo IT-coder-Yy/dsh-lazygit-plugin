@@ -2176,7 +2176,7 @@ interface SyncTabProps extends RepositoryTabProps {}
       const [busy, setBusy] = React.useState(false)
       const [understood, setUnderstood] = React.useState(false)
       const [outcome, setOutcome] = React.useState(null as ProposalExecutionResponse | null)
-      const [ranInfo, setRanInfo] = React.useState(null)
+      const [ranInfo, setRanInfo] = React.useState(null as { state?: string; message?: string } | null)
       const [partialInfo, setPartialInfo] = React.useState(null)
       const [verifyMsg, setVerifyMsg] = React.useState(null)
       const [collapsed, setCollapsed] = React.useState(false)
@@ -2230,12 +2230,12 @@ interface SyncTabProps extends RepositoryTabProps {}
               }
               setView(res.proposal)
               if (res.verified === true && res.proposal && res.proposal.proposalId) {
-                setRanInfo(res.changedState || '检测到预期结果已达成')
+                setRanInfo({ state: res.changedState })
                 scheduleClose(res.proposal.proposalId)
               } else if (res.partial === true && res.proposal && res.proposal.proposalId) {
                 setPartialInfo({ message: res.message || '预期结果未达成', state: res.changedState || '' })
               } else if (res.proposal && (res.proposal.status === 'succeeded' || res.proposal.status === 'verified')) {
-                setRanInfo(res.proposal.status === 'verified' ? '手动执行的预期结果已验证' : '命令已执行成功')
+                setRanInfo({ message: res.proposal.status === 'verified' ? '手动执行的预期结果已验证' : '命令已执行成功' })
                 scheduleClose(res.proposal.proposalId)
               } else if (res.proposal && res.proposal.status === 'failed') {
                 setBusy(false)
@@ -2351,7 +2351,7 @@ interface SyncTabProps extends RepositoryTabProps {}
         rpc({ action: 'verify', sessionId: String(sessionId), proposalId: proposal.proposalId })
           .then((res) => {
             if (res && res.verified === true) {
-              setRanInfo((res && res.changedState) || '检测到预期结果已达成')
+              setRanInfo({ state: res.changedState })
               scheduleClose(proposal.proposalId)
             } else if (res && res.partial === true) {
               setPartialInfo({ message: res.message || '预期结果未达成', state: (res && res.changedState) || '' })
@@ -2395,7 +2395,9 @@ interface SyncTabProps extends RepositoryTabProps {}
 
       if (ranInfo) {
         lines.push(React.createElement('div', { className: 'gg-ok gg-ran gg-proposal-result', key: 'ran', role: 'status' }, t('✔ 检测到预期结果已达成（已执行），即将关闭此建议')))
-        lines.push(React.createElement('pre', { className: 'gg-pre', key: 'ranstate' }, messageText(String(ranInfo))))
+        lines.push(ranInfo.state
+          ? React.createElement('pre', { className: 'gg-pre', key: 'ranstate' }, ranInfo.state)
+          : React.createElement('div', { key: 'ranstate' }, t(ranInfo.message || '检测到预期结果已达成')))
         return React.createElement('div', { className: 'gg-dock gg-dock-full' }, lines)
       }
 
@@ -2450,10 +2452,10 @@ interface SyncTabProps extends RepositoryTabProps {}
         if (outcome.error) oLines.push(messageText(String(outcome.error)))
         if (outcome.stdout) oLines.push(String(outcome.stdout))
         if (outcome.stderr) oLines.push(String(outcome.stderr))
-        const text = oLines.join('\n').trim() || t('（无输出）')
+        const text = oLines.join('\n').trim()
         lines.push(React.createElement('div', { className: 'gg-out gg-proposal-result', key: 'out', role: 'status', 'aria-live': 'polite' },
           React.createElement('div', { className: ok ? 'gg-ok' : 'gg-fail' }, ok ? t('✔ 执行成功') : t('✘ 执行失败')),
-          React.createElement('pre', null, text),
+          text ? React.createElement('pre', null, text) : React.createElement('div', null, t('（无输出）')),
         ))
         if (outcome.steps && outcome.steps.length) {
           const stepLines = outcome.steps.map((s: AnyRecord, i: number) => React.createElement('div', { className: 'gg-stepres', key: 'sr' + i },

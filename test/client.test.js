@@ -904,6 +904,22 @@ test('提交反馈跟随真实结果，失败保留多行说明，成功后才�
   } finally { ui.cleanup() }
 })
 
+for (const [status, result, tag, text] of [
+  ['succeeded', {}, 'div', '命令已执行成功'],
+  ['verified', {}, 'div', '手动执行的预期结果已验证'],
+  ['verified', { verified: true, changedState: '' }, 'div', '检测到预期结果已达成'],
+  ['verified', { verified: true, changedState: '## main' }, 'pre', '## main'],
+]) test(`建议完成后区分界面提示和 Git 原文（${text}）`, async t => {
+  const proposal = { proposalId: 'feedback', status, command: 'git status' }
+  t.mock.method(global, 'fetch', async () => ({ json: async () => ({ ok: true, proposal, ...result }) }))
+  const ui = stashHarness(() => {}, 'GitDock')
+  ui.props.timeoutFn = () => () => {}
+  try {
+    await ui.render(); await ui.render()
+    assert.equal(ui.nodes().find(node => node.args[2] === text)?.args[0], tag)
+  } finally { ui.cleanup() }
+})
+
 test('建议状态保留风险确认，成功反馈显示后不能在轮询前重复执行', async t => {
   let resolveExecution, executions = 0
   const proposal = { proposalId: 'ui-feedback', status: 'pending', risk: 'hard', command: 'git reset --hard HEAD', steps: [], copied: false }
@@ -927,7 +943,8 @@ test('建议状态保留风险确认，成功反馈显示后不能在轮询前�
     ui.button('确认并直接执行').args[1].onClick(); await ui.render()
     assert.equal(ui.button('执行中…').args[1]['aria-busy'], true)
     assert.equal(ui.button('复制命令（手动执行）').args[1].disabled, true)
-    resolveExecution({ ok: true, stdout: 'done' }); await ui.render(); await ui.render()
+    resolveExecution({ ok: true, stdout: '' }); await ui.render(); await ui.render()
+    assert.ok(ui.nodes().some(node => node.args[0] === 'div' && node.args[2] === '（无输出）'))
     assert.equal(ui.button('已执行').args[1].disabled, true)
     assert.ok(ui.nodes().some(node => node.args[1]?.className === 'gg-proposal-status' && node.args[2] === '已完成'))
     ui.button('已执行').args[1].onClick(); await ui.render()
