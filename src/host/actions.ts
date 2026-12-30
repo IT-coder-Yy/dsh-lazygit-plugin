@@ -3,6 +3,7 @@ import { stat } from 'node:fs/promises'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { join } from 'node:path'
 import { pipeline } from 'node:stream/promises'
+import { WORKBENCH_FONT_FILE, WORKBENCH_FONT_PATH } from '../shared/contracts'
 import type { LazyGitAction, ProposalView } from '../shared/contracts'
 import { deriveChecks, quoteShellArg, redactAndLimit } from './command-policy'
 import type { GitRepositoryService, ShellService } from './git-repository-service'
@@ -381,7 +382,7 @@ async function dispatchProposalAction(
 // DSH's built-in plugin asset route only serves images. Keep the font out of the client bundle.
 async function serveWorkbenchFont(req: IncomingMessage, res: ServerResponse): Promise<void> {
   if (req.method !== 'GET' && req.method !== 'HEAD') { sendJson(res, 405, { ok: false, error: 'method not allowed' }); return }
-  const file = join(__dirname, '../assets/fonts/Yozai-Regular.ttf')
+  const file = join(__dirname, '../assets/fonts', WORKBENCH_FONT_FILE)
   const info = await stat(file).catch(() => null)
   if (!info?.isFile()) { sendJson(res, 404, { ok: false, error: 'font not found' }); return }
   res.writeHead(200, {
@@ -405,7 +406,7 @@ export function registerLazyGitActions(webServer: WebServerService | null, depen
       const rejection = connection.requestRejection(req)
       if (rejection !== undefined) { sendJson(res, rejection, { ok: false, error: rejection === 401 ? 'unauthorized' : 'forbidden' }); return }
       if (req.headers?.['sec-fetch-site'] === 'cross-site') { sendJson(res, 403, { ok: false, error: 'cross-site request denied' }); return }
-      if (req.url?.split('?', 1)[0] === '/lazygit/fonts/Yozai-Regular.ttf') return serveWorkbenchFont(req, res)
+      if (req.url?.split('?', 1)[0] === '/' + WORKBENCH_FONT_PATH) return serveWorkbenchFont(req, res)
       if (req.method !== 'POST') { sendJson(res, 405, { ok: false, error: 'method not allowed' }); return }
       const contentType = req.headers?.['content-type']
       if (typeof contentType !== 'string' || !/^application\/json(?:\s*;|$)/i.test(contentType)) {

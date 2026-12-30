@@ -5,6 +5,7 @@ import { GitMergeTab } from './merge-tab'
 import { GitCommitActions } from './commit-actions'
 import { openSideChat, sideChatSessions } from './side-chat'
 import { rpc } from './rpc'
+import { WORKBENCH_FONT_PATH } from '../shared/contracts'
 import { parseConflictBlocks, chooseConflictBlock, conflictLineRanges } from './conflict-model'
 /**
  * dsh-lazygit-plugin Client half as a static Cordis plugin package.
@@ -340,7 +341,7 @@ interface SyncTabProps extends RepositoryTabProps {}
 
         @font-face {
           font-family: "LazyGit Yozai";
-          src: local("Yozai-Regular"), local("Yozai"), local("悠哉字体"), url("lazygit/fonts/Yozai-Regular.ttf") format("truetype");
+          src: local("Yozai-Regular"), local("Yozai"), local("悠哉字体"), url("${WORKBENCH_FONT_PATH}") format("truetype");
           font-display: swap;
         }
         /* The composer button and native tab title live outside the workbench. */
