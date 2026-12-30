@@ -1,4 +1,5 @@
 import { t, messageText } from './i18n'
+import { renderFeedback } from './feedback'
 const React = require('react') as typeof import('react')
 import type { ActionResult, ConflictDetail, ConflictOperation, ConflictState, ConflictVersion, LazyGitAction, LazyGitRequest, LazyGitResponse } from '../shared/contracts'
 import { chooseConflictBlock, conflictLineRanges, parseConflictBlocks } from './conflict-model'
@@ -126,9 +127,7 @@ export function GitConflictsTab(props: Props) {
 
   return h('section', { className: 'gg-tab-content gg-conflicts', 'aria-label': t('冲突解决') },
     h('div', { className: 'gg-tab-toolbar' }, h('strong', null, state ? label(state.operation) + ' · ' + state.files.length + t(' 个冲突') : t('正在读取冲突状态…')), button(t('刷新列表'), () => { void load() })),
-    message ? h('pre', { className: 'gg-workbench-error', role: 'status', style: { whiteSpace: 'pre-wrap' } },
-      messageText(message), diagnostics && '\n', diagnostics && h('code', null, diagnostics),
-    ) : null,
+    message ? renderFeedback('error', message, diagnostics) : null,
     state?.operation ? h('div', { className: 'gg-sync-actions' },
       h('p', null, state.files.length ? t('逐个保存并标记解决后，继续当前操作。') : state.mergeMode === 'squash' ? t('压缩合并结果已暂存，继续将创建一个单父提交；也可中止恢复。') : t('冲突均已暂存，可以继续；若 Git 提示空提交，可跳过当前提交。')),
       h('label', { className: 'gg-check' }, h('input', { type: 'checkbox', checked: risk, disabled: busy, onChange: e => setRisk(e.currentTarget.checked) }), t('我了解继续可能创建或重写提交；中止或跳过会丢弃本次处理内容')),

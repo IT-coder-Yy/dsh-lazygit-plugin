@@ -1,4 +1,5 @@
-import { t, messageText } from './i18n'
+import { t } from './i18n'
+import { renderFeedback } from './feedback'
 const React = require('react') as typeof import('react')
 import type { CommitEditAction, CommitEditState, LazyGitAction, LazyGitRequest, LazyGitResponse } from '../shared/contracts'
 
@@ -96,9 +97,7 @@ export function GitCommitActions(props: Props) {
   }, caption)
   return h('section', { className: 'gg-commit-form', 'aria-label': t('提交撤销与修正') },
     h('strong', null, t('提交撤销与修正')),
-    feedback ? h('pre', { className: feedback.error ? 'gg-workbench-error' : 'gg-idletext', role: 'status', style: { whiteSpace: 'pre-wrap' } },
-      messageText(feedback.message), feedback.diagnostics && '\n', feedback.diagnostics && h('code', null, feedback.diagnostics),
-    ) : null,
+    feedback ? renderFeedback(feedback.error ? 'error' : 'info', feedback.message, feedback.diagnostics) : null,
     state ? h('p', { className: 'gg-idletext' }, (state.branch || t('分离 HEAD')) + ' · HEAD ' + state.head.slice(0, 12)) : h('p', null, t('正在读取提交状态。可点击刷新重试。')),
     state?.blocked ? h('p', null, t('请先完成当前 Git 操作并解决冲突。')) : null,
     state && !state.branch ? h('p', null, t('请先切换到本地分支。')) : null,

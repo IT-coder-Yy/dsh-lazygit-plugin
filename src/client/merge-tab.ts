@@ -1,4 +1,5 @@
-import { t, messageText } from './i18n'
+import { t } from './i18n'
+import { renderFeedback } from './feedback'
 const React = require('react') as typeof import('react')
 import type { ConflictState, LazyGitAction, LazyGitRequest, LazyGitResponse, MergeMode, MergePreview, RepositoryReferences } from '../shared/contracts'
 
@@ -98,9 +99,7 @@ export function GitMergeTab(props: Props) {
   const button = (label: string, onClick: () => void, disabled = false, primary = false) => h('button', { type: 'button', className: 'gg-btn' + (primary ? ' primary' : ''), disabled: busy || disabled, onClick }, label)
   return h('section', { className: 'gg-tab-content', 'aria-label': t('合并分支') },
     h('div', { className: 'gg-tab-toolbar' }, h('strong', null, t('合并到当前分支 · ') + (references?.branches.find(branch => branch.current)?.name || t('未选择分支'))), button(t('刷新'), () => { void load() })),
-    message || diagnostics ? h('pre', { className: error ? 'gg-workbench-error' : 'gg-idletext', role: 'status', style: { whiteSpace: 'pre-wrap' } },
-      messageText(message), diagnostics && '\n', diagnostics && h('code', null, diagnostics),
-    ) : null,
+    message || diagnostics ? renderFeedback(error ? 'error' : 'info', message, diagnostics) : null,
     state?.operation || state?.files.length ? h('div', { className: 'gg-sync-actions' },
       h('p', null, state.operation === 'merge' ? (state.mergeMode === 'squash' ? t('压缩合并') : t('普通合并')) + t('进行中 · ') + state.files.length + t(' 个冲突') : t('请先处理当前 Git 操作或冲突。')),
       button(t('处理冲突'), props.onConflicts),

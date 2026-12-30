@@ -1,4 +1,5 @@
-import { t, messageText } from './i18n'
+import { t } from './i18n'
+import { renderFeedback } from './feedback'
 const React = require('react') as typeof import('react')
 import type { DiffResult, LazyGitAction, LazyGitRequest, LazyGitResponse, RepositoryFile, StashDetail, StashFile, StashSummary } from '../shared/contracts'
 import { beginTrackedRequest, cancelTrackedRequest, isAbortError, isTrackedRequestCurrent, mutationCommand, type RequestSlot } from './view-model'
@@ -149,9 +150,7 @@ export function GitStashesTab(props: Props) {
       button(loading ? t('正在刷新…') : t('刷新'), () => { setMessage(''); void load() }, loading),
       button(t('冲突解决'), props.onConflicts),
     ),
-    message || diagnostics ? h('div', { className: 'gg-stash-message', role: 'status' },
-      messageText(message), diagnostics && '\n', diagnostics && h('code', null, diagnostics),
-    ) : null,
+    message || diagnostics ? renderFeedback('stash', message, diagnostics) : null,
     h('div', { className: 'gg-commit-form' },
       h('strong', null, t('创建贮藏')),
       h('textarea', { className: 'gg-input', 'aria-label': t('贮藏说明'), placeholder: t('贮藏说明（可选）'), maxLength: 4096, rows: 2, value: description, disabled: busy, onChange: (event: React.ChangeEvent<HTMLTextAreaElement>) => setDescription(event.target.value) }),
