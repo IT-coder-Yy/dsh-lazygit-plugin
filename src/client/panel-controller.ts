@@ -7,7 +7,10 @@ export type Dispose = () => void
 
 const WORKBENCH_ID = 'dsh-lazygit-plugin'
 const WORKBENCH_KIND = 'lazygit'
-function WorkbenchTitle() { useLanguage(); return t('Git 工作台') }
+function WorkbenchTitle() {
+  useLanguage()
+  return React.createElement('span', { className: 'gg-workbench-tab-title' }, t('Git 工作台'))
+}
 
 /** Register a native tab without taking over the host's layout or other tabs. */
 export function registerWorkbench(ctx: AnyRecord, renderPanel: (props: {

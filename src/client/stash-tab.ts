@@ -1,4 +1,5 @@
-import { t, messageText } from './i18n'
+import { t } from './i18n'
+import { renderFeedback } from './feedback'
 const React = require('react') as typeof import('react')
 import type { DiffResult, LazyGitAction, LazyGitRequest, LazyGitResponse, RepositoryFile, StashDetail, StashFile, StashSummary } from '../shared/contracts'
 import { beginTrackedRequest, cancelTrackedRequest, isAbortError, isTrackedRequestCurrent, mutationCommand, type RequestSlot } from './view-model'
@@ -16,7 +17,6 @@ interface Props {
 type StashMutation = 'create-stash' | 'apply-stash' | 'pop-stash' | 'drop-stash' | 'branch-stash'
 const h = React.createElement
 const errorText = (error: unknown) => error instanceof Error ? error.message : String(error)
-const failureText = (response: { message: string; diagnostics?: string }) => response.message + (response.diagnostics ? '\n' + response.diagnostics : '')
 
 export function GitStashesTab(props: Props) {
   const [stashes, setStashes] = React.useState<StashSummary[]>([])
@@ -24,7 +24,8 @@ export function GitStashesTab(props: Props) {
   const [loading, setLoading] = React.useState(false)
   const [ready, setReady] = React.useState(false)
   const [busy, setBusy] = React.useState(false)
-  const [message, setMessage] = React.useState('')
+  const [{ message, diagnostics }, setFeedback] = React.useState<{ message: string; diagnostics?: string }>({ message: '' })
+  const setMessage = (message: string) => setFeedback({ message })
   const [description, setDescription] = React.useState('')
   const [includeUntracked, setIncludeUntracked] = React.useState(false)
   const [allFiles, setAllFiles] = React.useState(true)
@@ -62,11 +63,11 @@ export function GitStashesTab(props: Props) {
       ])
       if (!isTrackedRequestCurrent(listRequest, request)) return
       if (list.ok) setStashes(list.data)
-      else { setStashes([]); setMessage(failureText(list)) }
+      else { setStashes([]); setFeedback(list) }
       if (summary.ok) {
         setFiles(summary.data.files); setReady(true)
         setPaths(current => current.filter(path => summary.data.files.some(item => item.path === path)))
-      } else { setFiles([]); setMessage(failureText(summary)) }
+      } else { setFiles([]); setFeedback(summary) }
     } catch (error) {
       if (isTrackedRequestCurrent(listRequest, request) && !isAbortError(error)) setMessage(errorText(error))
     } finally { if (isTrackedRequestCurrent(listRequest, request)) setLoading(false) }
@@ -90,7 +91,7 @@ export function GitStashesTab(props: Props) {
       const response = await props.rpc({ action: 'get-stash-diff', sessionId: props.sessionId, selector: stash.selector, hash: stash.hash, path: next.path, untracked: next.untracked }, request.signal)
       if (!isTrackedRequestCurrent(diffRequest, request)) return
       if (response.ok) setDiff(response.data)
-      else setMessage(failureText(response))
+      else setFeedback(response)
     } catch (error) {
       if (isTrackedRequestCurrent(diffRequest, request) && !isAbortError(error)) setMessage(errorText(error))
     } finally { if (isTrackedRequestCurrent(diffRequest, request)) setDiffLoading(false) }
@@ -104,7 +105,7 @@ export function GitStashesTab(props: Props) {
       if (response.ok) {
         setDetail(response.data)
         if (response.data.files[0]) void selectFile(stash, response.data.files[0])
-      } else setMessage(failureText(response))
+      } else setFeedback(response)
     } catch (error) {
       if (isTrackedRequestCurrent(detailRequest, request) && !isAbortError(error)) setMessage(errorText(error))
     } finally { if (isTrackedRequestCurrent(detailRequest, request)) setDetailLoading(false) }
@@ -126,7 +127,7 @@ export function GitStashesTab(props: Props) {
       if (response.ok) {
         setMessage(action === 'branch-stash' ? '已创建并切换分支，恢复改动并删除该贮藏。' : command.label + '成功。')
         if (action === 'create-stash') { setDescription(''); setPaths([]); setAllFiles(true) }
-      } else setMessage(failureText(response))
+      } else setFeedback(response)
       await load()
     } catch (error) {
       complete(false)
@@ -149,7 +150,7 @@ export function GitStashesTab(props: Props) {
       button(loading ? t('正在刷新…') : t('刷新'), () => { setMessage(''); void load() }, loading),
       button(t('冲突解决'), props.onConflicts),
     ),
-    message ? h('div', { className: 'gg-stash-message', role: 'status' }, messageText(message)) : null,
+    message || diagnostics ? renderFeedback('stash', message, diagnostics) : null,
     h('div', { className: 'gg-commit-form' },
       h('strong', null, t('创建贮藏')),
       h('textarea', { className: 'gg-input', 'aria-label': t('贮藏说明'), placeholder: t('贮藏说明（可选）'), maxLength: 4096, rows: 2, value: description, disabled: busy, onChange: (event: React.ChangeEvent<HTMLTextAreaElement>) => setDescription(event.target.value) }),

@@ -138,4 +138,4 @@ The smoke test uses and cleans up a temporary DSH_HOME and Git repository. It do
 
 ## License
 
-[MIT](LICENSE)
+The plugin code is licensed under [MIT](LICENSE). The interface bundles [Yozai Regular v0.868](https://github.com/lxgw/yozai-font/releases/tag/v0.868) under the [SIL Open Font License 1.1](assets/fonts/OFL.txt) for offline use. Code, diffs, the conflict editor, and Git commands keep their monospace fonts.

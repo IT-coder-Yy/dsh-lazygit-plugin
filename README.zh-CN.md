@@ -138,4 +138,4 @@ DSH_INSTALL_DIR=/tmp/lazygit-dsh-check npm run test:dsh
 
 ## 许可证
 
-[MIT](LICENSE)
+插件代码采用 [MIT 许可证](LICENSE)。界面自带[悠哉字体常规版 v0.868](https://github.com/lxgw/yozai-font/releases/tag/v0.868)，遵循 [SIL 开放字体许可证 1.1](assets/fonts/OFL.txt)，离线可用。代码、Diff、冲突编辑器和 Git 命令保留等宽字体。

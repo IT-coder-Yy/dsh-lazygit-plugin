@@ -1,4 +1,5 @@
-import { t, messageText } from './i18n'
+import { t } from './i18n'
+import { renderFeedback } from './feedback'
 const React = require('react') as typeof import('react')
 import type { ConflictState, LazyGitAction, LazyGitRequest, LazyGitResponse, MergeMode, MergePreview, RepositoryReferences } from '../shared/contracts'
 
@@ -13,7 +14,6 @@ interface Props {
   renderRawDiff(diff: string): React.ReactNode
 }
 const h = React.createElement
-const failure = (value: { message: string; diagnostics?: string }) => value.message + (value.diagnostics ? '\n' + value.diagnostics : '')
 
 export function GitMergeTab(props: Props) {
   const [references, setReferences] = React.useState<RepositoryReferences | null>(null)
@@ -23,9 +23,9 @@ export function GitMergeTab(props: Props) {
   const [preview, setPreview] = React.useState<MergePreview | null>(null)
   const [busy, setBusy] = React.useState(false)
   const [loading, setLoading] = React.useState(false)
-  const [message, setMessage] = React.useState('')
-  const [messageIsError, setMessageIsError] = React.useState(false)
-  const showError = (text: string) => { setMessage(text); setMessageIsError(true) }
+  const [{ message, diagnostics, error }, setFeedback] = React.useState<{ message: string; diagnostics?: string; error?: boolean }>({ message: '' })
+  const setMessage = (message: string) => setFeedback({ message })
+  const showError = (message: string, diagnostics?: string) => setFeedback({ message, diagnostics, error: true })
   const [raw, setRaw] = React.useState(false)
   const [abortConfirmed, setAbortConfirmed] = React.useState(false)
   const mounted = React.useRef(true)
@@ -45,9 +45,9 @@ export function GitMergeTab(props: Props) {
       ])
       if (!mounted.current || controller.signal.aborted) return
       if (refs.ok) setReferences(refs.data)
-      else showError(failure(refs))
+      else showError(refs.message, refs.diagnostics)
       if (conflicts.ok) setState(conflicts.data)
-      else showError(failure(conflicts))
+      else showError(conflicts.message, conflicts.diagnostics)
     } catch (error) { if (mounted.current && !controller.signal.aborted) showError(String(error)) }
   }
   React.useEffect(() => {
@@ -63,7 +63,7 @@ export function GitMergeTab(props: Props) {
       const result = await props.rpc({ action: 'get-merge-preview', sessionId: props.sessionId, target }, controller.signal)
       if (!mounted.current || controller.signal.aborted) return
       if (result.ok) setPreview(result.data)
-      else showError(failure(result))
+      else showError(result.message, result.diagnostics)
     } catch (error) { if (mounted.current && !controller.signal.aborted) showError(String(error)) }
     finally { if (mounted.current && !controller.signal.aborted) setLoading(false) }
   }
@@ -81,10 +81,10 @@ export function GitMergeTab(props: Props) {
       complete(response.ok)
       if (!mounted.current) return
       if (response.ok) {
-        setState(response.data); setAbortConfirmed(false); setMessageIsError(false)
+        setState(response.data); setAbortConfirmed(false)
         setMessage(response.data.files.length ? '合并暂停，请处理冲突后继续或中止。' : response.data.mergeMode === 'squash' ? '压缩结果已暂存。点击“完成合并”创建一个提交，或中止恢复。' : response.data.operation ? '合并尚未完成，请继续或中止。' : finish === 'abort' ? '已中止合并。' : '合并已完成。')
         if (response.data.files.length) props.onConflicts()
-      } else showError(failure(response))
+      } else showError(response.message, response.diagnostics)
     } catch (error) { complete(false); if (mounted.current) showError(String(error)) }
     finally {
       mutating.current = false
@@ -99,7 +99,7 @@ export function GitMergeTab(props: Props) {
   const button = (label: string, onClick: () => void, disabled = false, primary = false) => h('button', { type: 'button', className: 'gg-btn' + (primary ? ' primary' : ''), disabled: busy || disabled, onClick }, label)
   return h('section', { className: 'gg-tab-content', 'aria-label': t('合并分支') },
     h('div', { className: 'gg-tab-toolbar' }, h('strong', null, t('合并到当前分支 · ') + (references?.branches.find(branch => branch.current)?.name || t('未选择分支'))), button(t('刷新'), () => { void load() })),
-    message ? h('pre', { className: messageIsError ? 'gg-workbench-error' : 'gg-idletext', role: 'status', style: { whiteSpace: 'pre-wrap' } }, messageText(message)) : null,
+    message || diagnostics ? renderFeedback(error ? 'error' : 'info', message, diagnostics) : null,
     state?.operation || state?.files.length ? h('div', { className: 'gg-sync-actions' },
       h('p', null, state.operation === 'merge' ? (state.mergeMode === 'squash' ? t('压缩合并') : t('普通合并')) + t('进行中 · ') + state.files.length + t(' 个冲突') : t('请先处理当前 Git 操作或冲突。')),
       button(t('处理冲突'), props.onConflicts),

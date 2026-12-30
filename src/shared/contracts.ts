@@ -1,5 +1,8 @@
 /** Shared Client-to-Host contracts. */
 
+export const WORKBENCH_FONT_FILE = 'Yozai-Regular.ttf'
+export const WORKBENCH_FONT_PATH = `lazygit/fonts/${WORKBENCH_FONT_FILE}`
+
 export type ProposalStatus = 'pending' | 'running' | 'succeeded' | 'failed' | 'verified' | 'dismissed'
 
 export type ActionErrorCode =

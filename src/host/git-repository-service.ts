@@ -86,7 +86,7 @@ function errorResult<T>(code: ActionErrorCode, message: string, diagnostics?: st
 }
 
 function outputOf(result: GitRunResult): string {
-  return ((result.stdout?.text ?? '') + (result.stderr?.text ?? '')).trim()
+  return (result.stdout?.text ?? '') + (result.stderr?.text ?? '')
 }
 
 function mutationErrorCode(result: GitRunResult): ActionErrorCode {
