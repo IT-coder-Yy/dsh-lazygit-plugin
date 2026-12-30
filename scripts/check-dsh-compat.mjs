@@ -105,7 +105,16 @@ try {
       ? (await registry.execute({ agent: caller, signal, calls: [{ type: 'tool-call', id: callId, name, arguments: JSON.stringify(args) }] })).results[0].result
       : await registry.execute({ callId, name, arguments: args, agent: caller, signal })
   }
-  const tool = async (name, args = {}, caller = agent) => {
+  const openChat = async () => {
+    const chat = await action('side-chat')
+    assert.equal(chat.ok, true, JSON.stringify(chat))
+    assert.notEqual(chat.sessionId, sessionId)
+    const child = await controller.resolveAgent(chat.sessionId)
+    assert.ifError(child.error)
+    return { chat, child }
+  }
+  const ptcChat = agent.ctx.get('agentPresets')?.composedPreset?.(agent.ctx) === 'ptc' ? await openChat() : undefined
+  const tool = async (name, args = {}, caller = ptcChat ? ptcChat.child.agent : agent) => {
     const result = await invokeTool(name, args, caller)
     assert.equal(result.isError, false, JSON.stringify(result))
     assert.equal(result.value.ok, true, JSON.stringify(result.value))
@@ -150,12 +159,8 @@ try {
   assert.equal(git('branch', '--list', 'compat-created').trim(), '')
   await data('execute', { proposalId: ready.proposalId })
   assert.equal(git('branch', '--list', 'compat-created').trim(), 'compat-created')
-  const chat = await action('side-chat')
-  assert.equal(chat.ok, true, JSON.stringify(chat))
-  assert.notEqual(chat.sessionId, sessionId)
+  const { chat, child } = ptcChat ?? await openChat()
   assert.equal((await action('side-chat')).sessionId, chat.sessionId)
-  const child = await controller.resolveAgent(chat.sessionId)
-  assert.ifError(child.error)
   const registry = child.agent.ctx.get('tools')
   const tools = (registry.getAll ? registry.getAll(child.agent) : registry.schemas(child.agent)).map(entry => entry.name)
   for (const name of ['git_propose', 'git_repo_state', 'git_diff']) assert.ok(tools.includes(name), name)
@@ -200,6 +205,7 @@ try {
     assert.equal(git('branch', '--list', 'stale-compat').trim(), '')
     assert.equal((await action('side-chat')).sessionId, chat.sessionId)
   }
+  if (ptcChat) assert.deepEqual(agent.ctx.get('tools').getAll(agent).map(entry => entry.name), ['run_code'])
   console.log(`DSH ${version}：Host 加载、客户端分发、认证、Git 读写、助手会话${directories ? '、worktree 切换与旧建议拦截' : '、旧目录接口'}通过。`)
 } finally {
   console.log = log
