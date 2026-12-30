@@ -97,8 +97,19 @@ export class SideChatService {
     if (this.configured.has(agent)) return
     this.requireGuard()
     const tools = agent.ctx.get('tools')
-    // Use only model-visible entries. PTC exposes run_code, which the guard also denies.
-    const entries: Runtime[] = typeof tools.getAll === 'function' ? tools.getAll(agent) : tools.schemas(agent)
+    let entries: Runtime[] = typeof tools.getAll === 'function' ? tools.getAll(agent) : tools.schemas(agent)
+    if (entries.length === 1 && entries[0]?.name === 'run_code' && typeof tools.setRoot === 'function'
+      && agent.ctx.get('agentPresets')?.composedPreset?.(agent.ctx) === 'ptc') {
+      // A scoped root receives the host's live, filtered registrations. Keep run_code disabled.
+      let source: Runtime | undefined
+      tools.setRoot({
+        register() { throw new Error('Git 助手只使用宿主已注册的工具') },
+        include(registry: Runtime) { source = registry; return () => { source = undefined } },
+        get(name: string, scope: Runtime) { return READ_TOOLS.has(name) ? source?.get(name, scope) : undefined },
+        getAll(scope: Runtime) { return source?.getAll(scope).filter((tool: Runtime) => READ_TOOLS.has(tool.name)) ?? [] },
+      })
+      entries = tools.getAll(agent)
+    }
     tools.restrict({ allow: entries.map(tool => tool.name).filter(name => READ_TOOLS.has(name)) })
     agent.ctx.get('systemPrompt').context({
       name: 'lazygit-assistant', order: 100, interpolate: false,
