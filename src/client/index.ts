@@ -1745,9 +1745,20 @@ interface SyncTabProps extends RepositoryTabProps {}
           }
           const nextState = syncResponse.data
           setState(nextState)
-          setRemote((current: string) => nextState.remotes.includes(current)
-            ? current
-            : nextState.upstream.split('/')[0] || nextState.remotes[0] || '')
+          setRemote((current: string) => {
+            const { branch, remotes, upstream } = nextState
+            if (remotes.includes(current)) return current
+            const refs = referenceResponse?.ok ? referenceResponse.data : undefined
+            const configured = refs?.branches.find(b => b.current && b.name === branch)?.upstreamRemote
+            const fallback = remotes[0] || ''
+            if (configured !== undefined) return remotes.includes(configured) ? configured : fallback
+            // Older responses omit the remote name. Only infer it from a remote-tracking ref.
+            const tracked = refs?.remotes.find(
+              ref => ref.name === upstream || 'remotes/' + ref.name === upstream,
+            )
+            const match = tracked && remotes.find(name => tracked.name.startsWith(name + '/'))
+            return match || fallback
+          })
           if (referenceResponse && referenceResponse.ok === true) {
             const nextTargets = [
               ...referenceResponse.data.branches.map((entry: BranchSummary) => String(entry.name || '')),
