@@ -1953,6 +1953,7 @@ interface SyncTabProps extends RepositoryTabProps {}
         proposalId: string
         failure: GitFailureContext
         status: 'ready' | 'requesting' | 'waiting' | 'finished' | 'error'
+        retry?: boolean
         error: string
       })
       const commandSeqRef = React.useRef(0)
@@ -1993,7 +1994,7 @@ interface SyncTabProps extends RepositoryTabProps {}
       const requestAnalysis = (retry = false) => {
         const current = pendingAnalysis
         if (!current) return
-        setPendingAnalysis({ ...current, status: 'requesting', error: '' })
+        setPendingAnalysis({ ...current, status: 'requesting', retry, error: '' })
         rpc({ action: 'request-analysis', sessionId: props.sessionId, proposalId: current.proposalId, retry })
           .then((response) => {
             if (!response?.ok) throw new Error(response?.error || '无法启动分析')
@@ -2137,7 +2138,9 @@ interface SyncTabProps extends RepositoryTabProps {}
         ? pendingAnalysis.failure.code === 'WINDOWS_SIGNAL_PIPE' ? t('Windows 沙箱阻止了 Git 的 sh.exe 创建信号管道。') : t('Windows 沙箱阻止了 Git 的 sh.exe 初始化 MSYS 运行环境。')
         : ''
       const chat = shellFailure && pendingAnalysis?.status !== 'finished' ? { running: false, reply: '', error: '' } : chatStatus
-      const analyzing = chat.running || pendingAnalysis?.status === 'requesting' || pendingAnalysis?.status === 'waiting'
+      const analyzing = pendingAnalysis ? pendingAnalysis.status === 'requesting' || pendingAnalysis.status === 'waiting' : chat.running
+      const retryBusy = !!pendingAnalysis && !analyzing && chatStatus.running
+      const canCancel = analyzing && !(pendingAnalysis?.retry && pendingAnalysis.status === 'requesting')
       const analysisBanner = tab === 'proposal' && (pendingAnalysis || chat.running || chat.reply || chat.error) ? React.createElement('div', { className: 'gg-analysis', role: 'status' },
         React.createElement('strong', null, shellHint ||
           (analyzing ? t('正在分析 Git 问题…') : (pendingAnalysis?.status === 'error' || chat.error) ? t('自动分析失败') : chat.reply ? t('助手回复 · 可展开聊天继续讨论') : t('分析已停止或未完成'))),
@@ -2145,10 +2148,11 @@ interface SyncTabProps extends RepositoryTabProps {}
         pendingAnalysis ? renderFailureDetails(pendingAnalysis.failure) : null,
         chat.reply && !chatExpanded ? React.createElement('div', { style: { whiteSpace: 'pre-wrap' } }, chat.reply) : null,
         (pendingAnalysis?.error || chat.error) ? React.createElement('div', { role: 'alert', className: 'gg-workbench-error' }, messageText(pendingAnalysis?.error || chat.error)) : null,
+        retryBusy && !pendingAnalysis?.error ? React.createElement('div', { className: 'gg-idletext' }, t('Git 助手正忙，请稍后重新分析。')) : null,
         analyzing ? React.createElement('div', { className: 'gg-idletext' }, t('助手正在读取信息并分析；修改命令仍需你点击确认执行。')) : null,
         React.createElement('div', { className: 'gg-actions' },
-          analyzing ? React.createElement('button', { className: 'gg-btn', onClick: cancelAnalysis }, t('取消分析')) : null,
-          !analyzing && pendingAnalysis ? React.createElement('button', { className: 'gg-btn', onClick: () => requestAnalysis(true) }, t('重新分析')) : null,
+          canCancel ? React.createElement('button', { className: 'gg-btn', onClick: cancelAnalysis }, t('取消分析')) : null,
+          !analyzing && pendingAnalysis ? React.createElement('button', { className: 'gg-btn', disabled: retryBusy, onClick: () => requestAnalysis(true) }, t('重新分析')) : null,
           React.createElement('button', { className: 'gg-btn', onClick: () => setChatExpanded(true) }, t('展开聊天 / 补充信息')),
         ),
       ) : null

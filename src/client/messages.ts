@@ -170,6 +170,7 @@ export const english: Record<string, string> = {
   '分析已停止或未完成': 'Analysis stopped or incomplete',
   '助手正在读取信息并分析；修改命令仍需你点击确认执行。': 'The assistant is reading and analyzing. Commands that make changes still require your confirmation.',
   '取消分析': 'Cancel analysis',
+  'Git 助手正忙，请稍后重新分析。': 'The Git assistant is busy. Retry analysis later.',
   '重新分析': 'Retry analysis',
   '展开聊天 / 补充信息': 'Open chat / Add details',
   '收起聊天': 'Collapse chat',

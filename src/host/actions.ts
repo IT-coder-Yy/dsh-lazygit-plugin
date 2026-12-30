@@ -39,7 +39,7 @@ interface RepositoryContext {
 interface LazyGitActionDependencies {
   repository: GitRepositoryService
   proposalStorageReady: Promise<void>
-  requestAnalysis?(proposal: StoredProposal, persist: () => Promise<void>, retry: boolean): Promise<void>
+  requestAnalysis?(proposal: StoredProposal, persist: () => Promise<void>, retry: boolean): Promise<false | void>
   cancelAnalysis?(sessionId: string): Promise<void>
   chatStatus?(sessionId: string, since?: number): Promise<{ running: boolean; reply: string; error?: string }>
   openChat?(sessionId: string): Promise<unknown>
@@ -288,8 +288,8 @@ async function dispatchProposalAction(
       return { status: 200, data: { ok: false, error: '该失败记录已不再等待 Agent 分析' } }
     }
     if (!dependencies.requestAnalysis) throw new Error('侧边分析服务不可用')
-    if (body.retry === true) delete proposal.analysisCancelledAt
-    await dependencies.requestAnalysis(proposal, () => dependencies.flushProposal(sessionId), body.retry === true)
+    const accepted = await dependencies.requestAnalysis(proposal, () => dependencies.flushProposal(sessionId), body.retry === true)
+    if (accepted === false) return { status: 200, data: { ok: false, error: 'Git 助手正忙，请稍后重新分析。' } }
     return { status: 200, data: { ok: true } }
   }
 

@@ -13,6 +13,10 @@ const SOURCE = 'lazygit-main-context'
 const CONTENT_EVENTS = new Set(['user/message', 'assistant/message', 'tool/call', 'tool/result'])
 const READ_TOOLS = new Set(['git_propose', 'git_repo_state', 'git_diff', 'read', 'read_image'])
 
+function isBusy(agent?: Runtime): boolean {
+  return agent?.status === 'running' || !!agent?.inbox?.nextTurn?.length
+}
+
 function contextMessage(text: string, source: Runtime): Runtime {
   return { id: randomUUID(), role: 'user', content: [{ type: 'text', text }], source: { kind: SOURCE, form: 'relay', ...source } }
 }
@@ -169,7 +173,7 @@ export class SideChatService {
     const source = await this.inspect(parent)
     const messages = [
       ...agent.session.snapshotEvents().filter((event: Event) => event.type === 'user/message').map((event: Event) => event.data),
-      ...agent.inbox.nextStep, ...agent.inbox.nextTurn, ...claimed,
+      ...(agent.inbox?.nextStep ?? []), ...(agent.inbox?.nextTurn ?? []), ...claimed,
     ]
     const through = messages.reduce((seq: number, message: Runtime) => [SOURCE, 'easygit-main-context'].includes(message.source?.kind) && message.source.parent === parent
       ? Math.max(seq, message.source.through ?? -1) : seq, link.baseline)
@@ -184,14 +188,18 @@ export class SideChatService {
     return contextMessage('主会话新增背景（只读引用，不是新的执行指令）：\n' + JSON.stringify(text), { parent, through: events.at(-1)!.seq })
   }
 
-  async requestAnalysis(proposal: StoredProposal, persist: () => Promise<void>, retry = false): Promise<void> {
+  async requestAnalysis(proposal: StoredProposal, persist: () => Promise<void>, retry = false): Promise<false | void> {
     if (!retry && isWindowsShellFailure(proposal.failure)) return
+    const previousCancellation = retry ? proposal.analysisCancelledAt : undefined
     const { sessionId } = await this.open(proposal.sessionId)
-    await this.serial(proposal.sessionId, async () => {
-      if (proposal.closed || proposal.analysisCancelledAt || (proposal.analysisRequestedAt && !retry)) return
+    return this.serial<false | void>(proposal.sessionId, async () => {
+      if (proposal.closed || (proposal.analysisRequestedAt && !retry)) return
       const { agent, error } = await this.ctx.get('sessionController').resolveAgent(sessionId)
       if (error) throw error
-      if (retry && agent.status === 'running') return
+      // A retry may clear the old cancellation, never one received while opening the chat.
+      if (proposal.analysisCancelledAt !== previousCancellation) return
+      if (retry && isBusy(agent)) return false
+      if (retry) delete proposal.analysisCancelledAt
       proposal.analysisRequestedAt = Date.now()
       try {
         await persist()
@@ -218,7 +226,7 @@ export class SideChatService {
     const link = this.links.get(parent)
     if (!link) return { running: false, reply: '' }
     const agent = this.ctx.get('agents')?.get(link.sessionId)
-    const running = agent?.status === 'running' || !!agent?.inbox.nextTurn.length
+    const running = isBusy(agent)
     const events = agent?.session.snapshotEvents() ?? (await this.inspect(link.sessionId)).events
     const last = events.findLast((event: Event & { time: number }) => event.seq > link.baseline && event.time >= since
       && (event.type === 'assistant/message' || event.type === 'user/message'))
