@@ -202,9 +202,11 @@ try {
     assert.equal(resolve((await data('get-summary')).topLevel), worktree)
     assert.equal(resolve((await tool('git_repo_state')).topLevel), worktree)
     assert.equal(resolve((await tool('git_repo_state', {}, child.agent)).topLevel), worktree)
-    const stale = await action('execute', { proposalId: proposal.proposalId })
-    assert.equal(stale.ok, false)
-    assert.match(stale.error, /工作目录已变化/)
+    assert.ok((await action('state')).proposal === null, '切换工作目录应隐藏旧建议')
+    for (const name of ['mark-copied', 'verify', 'execute']) {
+      const stale = await action(name, { proposalId: proposal.proposalId })
+      assert.ok(stale.ok === false && /工作目录已变化/.test(stale.error), name + ' 应拒绝旧建议')
+    }
     assert.equal(git('branch', '--list', 'stale-compat').trim(), '')
     assert.equal((await action('side-chat')).sessionId, chat.sessionId)
   }

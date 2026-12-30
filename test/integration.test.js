@@ -62,12 +62,24 @@ test('新版目录切换使旧建议失效，同时保留显式 workdir 和新�
     const exec = { agent: { id: sessionId, session } }
     const propose = args => registered.get('git_propose').execute({ intent: '创建分支', explanation: '目录测试', command: 'git branch compat-test', ...args }, exec)
     const execute = proposal => callHttp(route.handler, { action: 'execute', sessionId, proposalId: proposal.proposalId })
+    const manual = async (action, proposal) => (await callHttp(route.handler, { action, sessionId, proposalId: proposal.proposalId })).body
+    const copied = await propose({ command: 'git add -- a.txt' })
+    assert.equal((await manual('mark-copied', copied)).ok, true)
+    directory = current
+    fs.writeFileSync(path.join(original, 'a.txt'), 'manual change\n')
+    execFileSync('git', ['add', 'a.txt'], { cwd: original })
+    assert.equal((await manual('state', copied)).proposal, null)
+    assert.equal((await manual('verify', copied)).ok, false)
+    assert.notEqual(helpers.findProposal(sessionId, copied.proposalId).status, 'verified')
+    directory = original
     const old = await propose({})
     assert.equal(old.ok, true)
     directory = current
     const state = await registered.get('git_repo_state').execute({}, exec)
     assert.equal(state.workdir, current)
     assert.equal((await callHttp(route.handler, { action: 'get-summary', sessionId })).body.data.topLevel, current)
+    assert.equal((await manual('mark-copied', old)).ok, false)
+    assert.equal(helpers.findProposal(sessionId, old.proposalId).copied, false)
     const stale = await execute(old)
     assert.equal(stale.body.ok, false)
     assert.match(stale.body.error, /工作目录已变化/)
@@ -75,6 +87,7 @@ test('新版目录切换使旧建议失效，同时保留显式 workdir 和新�
     assert.equal(execFileSync('git', ['branch', '--list', 'compat-test'], { cwd: original, encoding: 'utf8' }), '')
     const explicit = await propose({ workdir: original })
     assert.equal(explicit.workdir, original)
+    assert.equal((await manual('mark-copied', explicit)).ok, true)
     assert.equal((await execute(explicit)).body.ok, true)
     const next = await propose({})
     assert.equal(next.workdir, current)
