@@ -405,7 +405,7 @@ export function registerLazyGitActions(webServer: WebServerService | null, depen
       const rejection = connection.requestRejection(req)
       if (rejection !== undefined) { sendJson(res, rejection, { ok: false, error: rejection === 401 ? 'unauthorized' : 'forbidden' }); return }
       if (req.headers?.['sec-fetch-site'] === 'cross-site') { sendJson(res, 403, { ok: false, error: 'cross-site request denied' }); return }
-      if (req.url === '/lazygit/fonts/Yozai-Regular.ttf') return serveWorkbenchFont(req, res)
+      if (req.url?.split('?', 1)[0] === '/lazygit/fonts/Yozai-Regular.ttf') return serveWorkbenchFont(req, res)
       if (req.method !== 'POST') { sendJson(res, 405, { ok: false, error: 'method not allowed' }); return }
       const contentType = req.headers?.['content-type']
       if (typeof contentType !== 'string' || !/^application\/json(?:\s*;|$)/i.test(contentType)) {

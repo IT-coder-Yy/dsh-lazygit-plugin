@@ -72,10 +72,11 @@ test('Client 与 Host 共用唯一 Action 数据契约', () => {
   }
 })
 
-function callHttp(handler, body, extraHeaders = {}) {
+function callHttp(handler, body, extraHeaders = {}, url = '/lazygit') {
   return new Promise((resolve) => {
     const req = new EventEmitter()
     req.method = 'POST'
+    req.url = url
     req.headers = { 'content-type': 'application/json', ...extraHeaders }
     req.destroy = () => req.emit('error', new Error('destroyed'))
     const res = {
@@ -510,7 +511,7 @@ test('Web 操作复用 DSH Connection 认证，拒绝未登录与不可信来源
   }
 })
 
-test('字体只从固定路径提供，保留 DSH 认证和跨站检查，不进入 Git 操作', async () => {
+for (const query of ['', '?v=0.868']) test(`字体只从固定路径提供，保留 DSH 认证和跨站检查，不进入 Git 操作（${query || '无参数'}）`, async () => {
   let route
   const services = {
     webServer: { register(definition) { route = definition } },
@@ -518,7 +519,7 @@ test('字体只从固定路径提供，保留 DSH 认证和跨站检查，不进
     tools: { register() {} },
   }
   plugin.apply({ get: key => services[key] })
-  const path = '/lazygit/fonts/Yozai-Regular.ttf'
+  const path = '/lazygit/fonts/Yozai-Regular.ttf' + query
   async function request(url, method = 'GET', headers = {}) {
     const chunks = []
     const response = new Writable({ write(chunk, _, done) { chunks.push(chunk); done() } })
@@ -528,7 +529,8 @@ test('字体只从固定路径提供，保留 DSH 认证和跨站检查，不进
   }
   assert.strictEqual((await request(path, 'GET', { cookie: '' })).status, 401)
   assert.strictEqual((await request(path, 'GET', { 'sec-fetch-site': 'cross-site' })).status, 403)
-  assert.strictEqual((await request(path, 'POST')).status, 405)
+  const post = await callHttp(route.handler, { action: 'state', sessionId: 'test' }, { cookie: 'session' }, path)
+  assert.strictEqual(post.status, 405)
   assert.strictEqual((await request('/lazygit')).status, 405)
   assert.strictEqual((await request('/lazygit/fonts/OFL.txt')).status, 405)
   const head = await request(path, 'HEAD')
