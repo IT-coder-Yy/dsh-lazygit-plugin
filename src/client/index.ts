@@ -2371,18 +2371,22 @@ interface SyncTabProps extends RepositoryTabProps {}
           .catch((err) => { finish?.(false); setOutcome({ ok: false, error: errorText(err) }) })
           .then(() => setBusy(false))
       }
-      const onCopy = () => {
+      const onCopy = async () => {
+        if (!canCopy) return
         try {
           const nav = typeof navigator !== 'undefined' ? navigator : null
           if (nav && nav.clipboard && typeof nav.clipboard.writeText === 'function') {
+            // The user can switch worktrees before the next poll reaches the dock.
+            const state = await rpc({ action: 'state', sessionId: String(sessionId) })
+            if (!state.ok) return setVerifyMsg(state.error)
+            const latest = state.proposal
+            if (latest?.proposalId !== proposal.proposalId || currentProposalId.current !== proposal.proposalId ||
+              latest.copied || (latest.status && latest.status !== 'pending')) return refresh()
             const text = steps.map((s: AnyRecord) => s.command).join(' && \\\n')
-            nav.clipboard.writeText(text)
-              .then(() => rpc({ action: 'mark-copied', sessionId: String(sessionId), proposalId: proposal.proposalId, confirm: understood }))
-              .then((res) => {
-                if (!res || res.ok !== true) setVerifyMsg((res && res.error) || '无法记录复制状态')
-                refresh()
-              })
-              .catch((err) => setVerifyMsg('复制失败：' + errorText(err)))
+            await nav.clipboard.writeText(text)
+            const res = await rpc({ action: 'mark-copied', sessionId: String(sessionId), proposalId: proposal.proposalId, confirm: understood })
+            setVerifyMsg(res.ok ? null : res.error || '无法记录复制状态')
+            refresh()
           } else setVerifyMsg('当前环境不支持剪贴板 API，请逐条选择命令后手动复制')
         } catch (e) { setVerifyMsg('复制失败：' + errorText(e)) }
       }
@@ -2397,7 +2401,7 @@ interface SyncTabProps extends RepositoryTabProps {}
             } else if (res && res.partial === true) {
               setPartialInfo({ message: res.message || '预期结果未达成', state: (res && res.changedState) || '' })
             } else {
-              setVerifyMsg((res && res.message) || '未检测到预期结果，看起来还没有执行')
+              setVerifyMsg(res?.error || res?.message || '未检测到预期结果，看起来还没有执行')
             }
           })
           .catch((err) => { setVerifyMsg(errorText(err)) })
@@ -2450,9 +2454,9 @@ interface SyncTabProps extends RepositoryTabProps {}
         return React.createElement('div', { className: 'gg-dock gg-dock-full' }, lines)
       }
 
+      if (verifyMsg) lines.push(React.createElement('div', { className: 'gg-riskline', key: 'vmsg' }, messageText(verifyMsg)))
       if (isCopied && isPending) {
         lines.push(React.createElement('div', { className: 'gg-intent', key: 'copied' }, t('命令已用 && 连接后复制，任一步失败都会停止。面板会比对复制前后的目标状态。')))
-        if (verifyMsg) lines.push(React.createElement('div', { className: 'gg-riskline', key: 'vmsg' }, messageText(verifyMsg)))
         const acts = []
         acts.push(React.createElement('button', { key: 'verify', className: 'gg-btn primary', onClick: onVerify }, t('重新检测')))
         acts.push(React.createElement('button', { key: 'drop', className: 'gg-btn', onClick: () => doDismiss(proposal.proposalId) }, t('放弃建议')))

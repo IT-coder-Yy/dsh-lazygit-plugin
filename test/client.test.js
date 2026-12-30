@@ -1169,6 +1169,34 @@ test('建议状态保留风险确认，成功反馈显示后不能在轮询前�
   } finally { ui.cleanup() }
 })
 
+test('复制前确认建议仍属于当前工作目录，剪贴板拒绝时不标记已复制', async t => {
+  const proposal = { proposalId: 'copy', status: 'pending', command: 'git status' }
+  const writes = []
+  let current = proposal, denied = false, marked = 0
+  t.mock.getter(globalThis, 'navigator', () => ({ clipboard: { async writeText(text) {
+    if (denied) throw new Error('denied')
+    writes.push(text)
+  } } }))
+  t.mock.method(global, 'fetch', async (_, options) => {
+    if (JSON.parse(options.body).action === 'mark-copied') marked++
+    return { json: async () => ({ ok: true, proposal: current }) }
+  })
+  const ui = stashHarness(null, 'GitDock')
+  t.after(ui.cleanup)
+  await ui.render(); await ui.render()
+  const copy = async () => { ui.button('复制命令（手动执行）').args[1].onClick(); await ui.render(); await ui.render() }
+  denied = true
+  await copy()
+  assert.equal(marked, 0)
+  denied = false
+  await copy()
+  assert.equal(marked, 1)
+  current = null
+  await copy()
+  assert.deepEqual(writes, ['git status'])
+  assert.equal(marked, 1)
+})
+
 test('变更文件暂存、取消暂存后跟随 Diff 分组，提交后清空旧 Diff 并丢弃迟到响应', async () => {
   let files = [{ path: 'a.txt', indexStatus: ' ', workTreeStatus: 'M' }]
   const requests = []
