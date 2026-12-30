@@ -190,6 +190,18 @@ test('redactSecrets 脱敏 URL 凭证与常见令牌', () => {
   assert.ok(redactAndLimit('x'.repeat(25000)).length < 20100)
 })
 
+test('贮藏列表失败时保留 Git 诊断的首尾空白和缩进，并继续脱敏', async () => {
+  const repository = new helpers.GitRepositoryService({
+    resolve: request => request,
+    run: async ({ command }) => command === 'git rev-parse --show-toplevel'
+      ? { exitCode: 0, stdout: { text: '/repo\n' } }
+      : { exitCode: 1, stderr: { text: '  变更\n\t  fatal: 中文.txt?token=example  \n' } },
+  })
+  const result = await repository.getStashes('/repo')
+  assert.strictEqual(result.code, 'GIT_FAILED')
+  assert.strictEqual(result.diagnostics, '  变更\n\t  fatal: 中文.txt?token=[REDACTED]  \n')
+})
+
 test('addPathsOf 剔除 add 的 flags 与 -- 分隔符', () => {
   assert.strictEqual(addPathsOf('git add -f docs/a.md frontend/b.ts'), 'docs/a.md frontend/b.ts')
   assert.strictEqual(addPathsOf('git add -- a.txt'), 'a.txt')
