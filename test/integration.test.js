@@ -425,6 +425,26 @@ test('建分支：switch -c 后 branch 校验通过，且仓库指纹发生变�
   } finally { cleanup(dir) }
 })
 
+test('远端名前缀重叠时，分支列表返回 Git 配置的实际远端', async () => {
+  const dir = createRepo()
+  const git = (...args) => execFileSync('git', args, { cwd: dir })
+  try {
+    git('branch', 'other')
+    git('update-ref', 'refs/remotes/zeta/team/main', 'HEAD')
+    for (const [branch, remote, target] of [['main', 'zeta/team', 'main'], ['other', 'zeta', 'team/main']]) {
+      git('config', 'remote.' + remote + '.fetch', '+refs/heads/*:refs/remotes/' + remote + '/*')
+      git('config', 'branch.' + branch + '.remote', remote)
+      git('config', 'branch.' + branch + '.merge', 'refs/heads/' + target)
+    }
+    const references = await new helpers.GitRepositoryService(makeShell(dir)).getBranches(dir)
+    assert.equal(references.ok, true, JSON.stringify(references))
+    assert.deepStrictEqual(references.data.branches.map(b => [b.name, b.upstream, b.upstreamRemote]).sort(), [
+      ['main', 'zeta/team/main', 'zeta/team'],
+      ['other', 'zeta/team/main', 'zeta'],
+    ])
+  } finally { cleanup(dir) }
+})
+
 test('同步工作台：Fetch、仅快进 Pull、Push 设置上游及 Rebase 中止使用真实仓库', async () => {
   const dir = createRepo()
   const bare = fs.mkdtempSync(path.join(os.tmpdir(), 'gg-remote-'))
