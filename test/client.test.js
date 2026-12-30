@@ -838,6 +838,29 @@ test('同步页仅从已配置的远端选择 Fetch 目标，刷新保留有效�
   state.remotes = ['origin']
   await refresh(ui)
   assert.equal(select(ui).value, 'origin')
+
+  for (const [sessionId, topLevel, branch, upstreamRemote, manual] of [
+    ['a', '/one', 'main', 'zeta'],
+    ['a', '/one', 'topic', 'zeta/team'],
+    ['a', '/one', 'main', 'zeta', true],
+    ['a', '/two', 'main', 'zeta/team', true],
+    ['b', '/two', 'main', 'zeta', true],
+  ]) {
+    if (manual) select(ui).onChange({ target: { value: 'backup' } })
+    ui.props.sessionId = sessionId
+    state = { topLevel, branch, upstream: 'zeta/team/main', remotes: ['backup', 'zeta', 'zeta/team'] }
+    let finish
+    references = new Promise(resolve => { finish = resolve })
+    await refresh(ui)
+    assert.equal(ui.button('Fetch').args[1].disabled, true)
+    finish({ ok: true, data: { branches: [{ name: branch, current: true, upstreamRemote }], remotes: [{ name: state.upstream }] } })
+    await ui.render(); await ui.render()
+    assert.equal(select(ui).value, upstreamRemote)
+    assert.equal(ui.button('Fetch').args[1].disabled, false)
+    ui.button('Fetch').args[1].onClick()
+    await ui.render()
+    assert.equal(fetches.at(-1), upstreamRemote)
+  }
 })
 
 test('界面语言持久化、订阅通知及存储不可用时的降级', () => {

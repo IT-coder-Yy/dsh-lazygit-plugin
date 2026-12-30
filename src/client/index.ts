@@ -1722,6 +1722,8 @@ interface SyncTabProps extends RepositoryTabProps {}
       const [state, setState] = React.useState(null as SyncState | null)
       const [targets, setTargets] = React.useState([] as string[])
       const [remote, setRemote] = React.useState('')
+      const [remoteReady, setRemoteReady] = React.useState(false)
+      const manualRemote = React.useRef(null as null | { sessionId: string; topLevel: string; branch: string; remote: string })
       const [rebaseTarget, setRebaseTarget] = React.useState('')
       const [riskAccepted, setRiskAccepted] = React.useState(false)
       const [busy, setBusy] = React.useState(false)
@@ -1732,6 +1734,7 @@ interface SyncTabProps extends RepositoryTabProps {}
 
       const load = (manual = false): Promise<boolean> => {
         if (manual) refreshFeedback.begin()
+        setRemoteReady(false)
         const request = beginTrackedRequest(stateRequestRef)
         return Promise.all([
           rpc({ action: 'get-sync-state', sessionId }, request.signal),
@@ -1745,20 +1748,23 @@ interface SyncTabProps extends RepositoryTabProps {}
           }
           const nextState = syncResponse.data
           setState(nextState)
-          setRemote((current: string) => {
-            const { branch, remotes, upstream } = nextState
-            if (remotes.includes(current)) return current
+          const { branch, topLevel, remotes, upstream } = nextState
+          const selected = manualRemote.current
+          if (selected?.sessionId === sessionId && selected.topLevel === topLevel
+            && selected.branch === branch && remotes.includes(selected.remote)) {
+            setRemote(selected.remote)
+          } else {
+            manualRemote.current = null
             const refs = referenceResponse?.ok ? referenceResponse.data : undefined
-            const configured = refs?.branches.find(b => b.current && b.name === branch)?.upstreamRemote
-            const fallback = remotes[0] || ''
-            if (configured !== undefined) return remotes.includes(configured) ? configured : fallback
+            let target = refs?.branches.find(b => b.current && b.name === branch)?.upstreamRemote
             // Older responses omit the remote name. Only infer it from a remote-tracking ref.
-            const tracked = refs?.remotes.find(
-              ref => ref.name === upstream || 'remotes/' + ref.name === upstream,
-            )
-            const match = tracked && remotes.find(name => tracked.name.startsWith(name + '/'))
-            return match || fallback
-          })
+            if (target === undefined) {
+              const tracked = refs?.remotes.find(ref => ref.name === upstream || 'remotes/' + ref.name === upstream)
+              target = tracked && remotes.find(name => tracked.name.startsWith(name + '/'))
+            }
+            setRemote(target && remotes.includes(target) ? target : remotes[0] || '')
+          }
+          setRemoteReady(true)
           if (referenceResponse && referenceResponse.ok === true) {
             const nextTargets = [
               ...referenceResponse.data.branches.map((entry: BranchSummary) => String(entry.name || '')),
@@ -1826,6 +1832,7 @@ interface SyncTabProps extends RepositoryTabProps {}
       }
 
       const hasRemote = !!(state && state.remotes.length)
+      const canUseRemote = !busy && remoteReady && !!remote
       const canUseHistory = !!state && !state.rebaseInProgress && state.conflictCount === 0
       const pushPayload = state && !state.upstream
         ? { remote, branch: state.branch, setUpstream: true }
@@ -1863,11 +1870,15 @@ interface SyncTabProps extends RepositoryTabProps {}
             React.createElement('label', { className: 'gg-field', htmlFor: 'gg-sync-remote' },
               React.createElement('span', { className: 'gg-field-label' }, t('远程仓库')),
               React.createElement('select', {
-                id: 'gg-sync-remote', className: 'gg-input', value: remote, disabled: busy || !hasRemote,
-                onChange: (event: AnyRecord) => setRemote(String(event.target.value || '')),
+                id: 'gg-sync-remote', className: 'gg-input', value: remote, disabled: !canUseRemote,
+                onChange: (event: AnyRecord) => {
+                  const value = String(event.target.value || '')
+                  if (state) manualRemote.current = { sessionId, topLevel: state.topLevel, branch: state.branch, remote: value }
+                  setRemote(value)
+                },
               }, state ? state.remotes.map((entry: string) => React.createElement('option', { value: entry, key: entry }, entry)) : null),
             ),
-            React.createElement('button', { className: 'gg-btn', type: 'button', disabled: busy || !remote, onClick: () => { void run('fetch', { remote }) } }, 'Fetch'),
+            React.createElement('button', { className: 'gg-btn', type: 'button', disabled: !canUseRemote, onClick: () => { void run('fetch', { remote }) } }, 'Fetch'),
           ),
           React.createElement('div', { className: 'gg-actions' },
             React.createElement('button', {
@@ -1878,7 +1889,7 @@ interface SyncTabProps extends RepositoryTabProps {}
             }, t('Pull（仅快进）')),
             React.createElement('button', {
               className: 'gg-btn primary', type: 'button',
-              disabled: busy || !state?.branch || !canUseHistory || (!state?.upstream && !remote),
+              disabled: busy || !state?.branch || !canUseHistory || (!state?.upstream && !canUseRemote),
               title: state && !state.upstream ? t('首次推送会建立上游跟踪') : t('推送当前分支到已配置上游'),
               onClick: () => { void run('push', pushPayload) },
             }, state?.upstream ? 'Push' : t('Push 并设置上游')),
