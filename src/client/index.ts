@@ -1849,7 +1849,10 @@ interface SyncTabProps extends RepositoryTabProps {}
         message ? React.createElement('div', { className: 'gg-workbench-error' }, messageText(message)) : null,
         diagnostics ? React.createElement('pre', { className: 'gg-diagnostics' }, diagnostics) : null,
         state ? React.createElement('div', { className: 'gg-sync-grid' },
-          React.createElement('div', { className: 'gg-sync-card' }, React.createElement('strong', null, t('上游分支')), React.createElement('code', { className: 'gg-sync-value' }, state.upstream || t('未设置'))),
+          React.createElement('div', { className: 'gg-sync-card' },
+            React.createElement('strong', null, t('上游分支')),
+            React.createElement(state.upstream ? 'code' : 'span', { className: 'gg-sync-value' }, state.upstream || t('未设置')),
+          ),
           React.createElement('div', { className: 'gg-sync-card' }, React.createElement('strong', null, t('提交差异')), React.createElement('span', { className: 'gg-sync-value' }, t('领先 ') + state.ahead + t(' · 落后 ') + state.behind)),
           React.createElement('div', { className: 'gg-sync-card' }, React.createElement('strong', null, t('工作区')), React.createElement('span', { className: 'gg-sync-value' }, statusText)),
           React.createElement('div', { className: 'gg-sync-card' }, React.createElement('strong', null, t('远程仓库')), React.createElement('span', { className: 'gg-sync-value' }, state.remotes.join('、') || t('未配置'))),
@@ -2454,14 +2457,14 @@ interface SyncTabProps extends RepositoryTabProps {}
 
       if (outcome) {
         const ok = outcome.ok === true
-        const oLines = []
-        if (outcome.error) oLines.push(messageText(String(outcome.error)))
-        if (outcome.stdout) oLines.push(String(outcome.stdout))
-        if (outcome.stderr) oLines.push(String(outcome.stderr))
-        const text = oLines.join('\n').trim()
+        // The host can also return the Git output as the error message.
+        const output = [outcome.stdout, outcome.stderr].filter(Boolean)
+        const message = outcome.error && !output.includes(outcome.error) ? messageText(outcome.error) : ''
         lines.push(React.createElement('div', { className: 'gg-out gg-proposal-result', key: 'out', role: 'status', 'aria-live': 'polite' },
           React.createElement('div', { className: ok ? 'gg-ok' : 'gg-fail' }, ok ? t('✔ 执行成功') : t('✘ 执行失败')),
-          text ? React.createElement('pre', null, text) : React.createElement('div', null, t('（无输出）')),
+          message ? React.createElement('div', { className: 'gg-failure-value' }, message) : null,
+          output.length ? React.createElement('pre', null, output.join('\n')) : null,
+          !message && !output.length ? React.createElement('div', null, t('（无输出）')) : null,
         ))
         if (outcome.steps && outcome.steps.length) {
           const stepLines = outcome.steps.map((s: AnyRecord, i: number) => React.createElement('div', { className: 'gg-stepres', key: 'sr' + i },
