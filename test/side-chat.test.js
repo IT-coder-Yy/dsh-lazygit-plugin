@@ -103,6 +103,38 @@ test('PTC 只公开 run_code 时不放开执行入口或隐藏的工具', async 
   assert.equal(f.guards[0]({ agent: f.parent, name: 'run_code' }), undefined)
 })
 
+test('PTC 侧聊只为本会话公开仍可见的白名单工具，重复打开不重复安装', async () => {
+  const f = fixture({ main: { sessionId: 'restored', baseline: 0 } })
+  const child = f.agent('restored'), tools = f.ctx.get('tools')
+  const visible = ['run_code', 'write', 'git_repo_state', 'git_diff', 'git_propose', 'read'].map(name => ({ name }))
+  const allowed = visible.slice(2)
+  let root, restriction
+  const get = child.ctx.get
+  child.ctx.get = key => key === 'agentPresets' ? { composedPreset: () => 'ptc' } : get(key)
+  tools.getAll = scope => root && scope === child ? root.getAll(scope) : [{ name: 'run_code' }]
+  tools.getRegistration = () => assert.fail('仅可使用宿主提供的可见工具')
+  tools.restrict = filter => { restriction = filter }
+  tools.setRoot = registry => {
+    assert.equal(root, undefined)
+    root = registry
+    root.include({
+      getAll(scope) { assert.equal(scope, child); return visible },
+      get(name, scope) { return this.getAll(scope).find(tool => tool.name === name) },
+    })
+  }
+  await f.listeners['agent/created']({ agent: child })
+  await f.service.open('main')
+  assert.deepEqual(tools.getAll(child), allowed)
+  assert.deepEqual(restriction.allow, allowed.map(tool => tool.name))
+  assert.deepEqual(tools.getAll(f.parent), [{ name: 'run_code' }])
+  for (const tool of allowed) assert.equal(root.get(tool.name, child), tool)
+  for (const name of ['run_code', 'write', 'read_image']) assert.equal(root.get(name, child), undefined)
+  visible.pop()
+  assert.equal(root.get('read', child), undefined)
+  assert.deepEqual(tools.getAll(child), allowed.slice(0, -1))
+  assert.match(f.guards[0]({ agent: child, name: 'run_code' }), /点击执行/)
+})
+
 test('缺少工具执行保护时拒绝创建助手会话', async () => {
   const f = fixture()
   delete f.ctx.get('tools').guard
