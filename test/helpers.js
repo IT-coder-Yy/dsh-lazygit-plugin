@@ -1,12 +1,19 @@
 'use strict'
 /**
- * Test helpers: a minimal child_process shell adapter for ctx.get('shell') and
- * temporary Git repository setup and cleanup.
+ * Test helpers for packaged assets, the Harness shell and temporary repositories.
  */
+const assert = require('node:assert/strict')
 const { execFileSync } = require('node:child_process')
 const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
+
+// Use the published file list as an independent check on the client and host.
+function workbenchFont() {
+  const fonts = require('../package.json').files.filter(file => /^assets\/fonts\/[^/]+\.ttf$/.test(file))
+  assert.equal(fonts.length, 1, 'package.json 应声明一个工作台 TTF 字体文件')
+  return { asset: fonts[0], url: 'lazygit/fonts/' + path.basename(fonts[0]) }
+}
 
 /**
  * Minimal shell adapter with the Harness resolve-to-run shape.
@@ -61,4 +68,4 @@ function cleanup(dir) {
   fs.rmSync(dir, { recursive: true, force: true })
 }
 
-module.exports = { makeShell, createRepo, cleanup }
+module.exports = { makeShell, createRepo, cleanup, workbenchFont }

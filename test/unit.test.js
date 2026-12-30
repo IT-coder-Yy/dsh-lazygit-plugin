@@ -9,6 +9,7 @@ const { EventEmitter } = require('node:events')
 const { existsSync, readFileSync } = require('node:fs')
 const { join } = require('node:path')
 const { Writable } = require('node:stream')
+const { workbenchFont } = require('./helpers')
 const plugin = require('../lib')
 const { helpers } = plugin
 
@@ -531,7 +532,8 @@ for (const query of ['', '?v=0.868']) test(`字体只从固定路径提供，保
     tools: { register() {} },
   }
   plugin.apply({ get: key => services[key] })
-  const path = '/lazygit/fonts/Yozai-Regular.ttf' + query
+  const { url, asset } = workbenchFont()
+  const path = '/' + url + query
   async function request(url, method = 'GET', headers = {}) {
     const chunks = []
     const response = new Writable({ write(chunk, _, done) { chunks.push(chunk); done() } })
@@ -554,7 +556,7 @@ for (const query of ['', '?v=0.868']) test(`字体只从固定路径提供，保
   assert.strictEqual(font.headers['Content-Type'], 'font/ttf')
   assert.strictEqual(font.headers['Content-Length'], font.body.length)
   assert.match(font.headers['Cache-Control'], /private, max-age=\d+/)
-  assert.ok(font.body.equals(readFileSync(join(__dirname, '../assets/fonts/Yozai-Regular.ttf'))))
+  assert.ok(font.body.equals(readFileSync(join(__dirname, '..', asset))))
 })
 
 test('认证服务缺失时 Web 操作失败关闭', async () => {

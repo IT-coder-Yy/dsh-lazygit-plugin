@@ -6,6 +6,7 @@ import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import { workbenchFont } from '../test/helpers.js'
 
 // Run against an independently installed release, never the user's DSH_HOME.
 assert.ok(process.env.DSH_INSTALL_DIR, '请设置 DSH_INSTALL_DIR，指向单独安装 @deepseek-ai/dsh 的 npm prefix')
@@ -56,24 +57,28 @@ try {
   const cookie = login.headers.getSetCookie().map(value => value.split(';')[0]).join('; ')
   assert.ok(cookie, 'DSH 应颁发浏览器认证 cookie')
   assert.equal((await fetch(base + 'lazygit', { method: 'POST' })).status, 401)
-  const fontUrl = base + 'lazygit/fonts/Yozai-Regular.ttf'
-  assert.equal((await fetch(fontUrl, { method: 'HEAD' })).status, 401)
-  const font = await fetch(fontUrl, { method: 'HEAD', headers: { cookie } })
-  assert.equal(font.status, 200)
-  assert.equal(font.headers.get('content-type'), 'font/ttf')
-  const post = async body => {
-    const response = await fetch(base + 'lazygit', {
-      method: 'POST', headers: { 'Content-Type': 'application/json', cookie },
-      body: JSON.stringify(body), signal: AbortSignal.timeout(30_000),
-    })
+  const post = (url, body) => fetch(url, {
+    method: 'POST', headers: { 'Content-Type': 'application/json', cookie },
+    body: JSON.stringify(body), signal: AbortSignal.timeout(30_000),
+  })
+  const controller = ctx.get('sessionController')
+  const { sessionId } = await controller.create({ cwd: repo })
+  const fontPath = workbenchFont().url
+  for (const query of ['', '?v=compat']) {
+    const fontUrl = base + fontPath + query
+    assert.equal((await fetch(fontUrl, { method: 'HEAD' })).status, 401)
+    const font = await fetch(fontUrl, { method: 'HEAD', headers: { cookie } })
+    assert.equal(font.status, 200)
+    assert.equal(font.headers.get('content-type'), 'font/ttf')
+    assert.equal((await post(fontUrl, { action: 'state', sessionId })).status, 405)
+  }
+  const { agent, error } = await controller.resolveAgent(sessionId)
+  assert.ifError(error)
+  const action = async (name, extra = {}) => {
+    const response = await post(base + 'lazygit', { action: name, sessionId, ...extra })
     assert.equal(response.status, 200)
     return response.json()
   }
-  const controller = ctx.get('sessionController')
-  const { sessionId } = await controller.create({ cwd: repo })
-  const { agent, error } = await controller.resolveAgent(sessionId)
-  assert.ifError(error)
-  const action = (name, extra = {}) => post({ action: name, sessionId, ...extra })
   const tool = async (name, args = {}) => {
     const registry = ctx.get('tools'), callId = randomUUID(), signal = AbortSignal.timeout(30_000)
     // DSH 0.2.2 executes batches; earlier releases execute one call directly.

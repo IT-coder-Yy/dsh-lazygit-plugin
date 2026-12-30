@@ -2,6 +2,7 @@
 
 const { test } = require('node:test')
 const assert = require('node:assert')
+const { workbenchFont } = require('./helpers')
 
 function loadClientPlugin(reactOverrides = {}, browser = {}) {
   let clientPlugin
@@ -269,7 +270,7 @@ function workbenchStyles(clientPlugin = loadClientPlugin()) {
 test('工作台、入口和原生标签使用离线悠哉字体，代码、命令和冲突编辑器保留等宽字体', () => {
   const css = workbenchStyles().textContent
   const face = css.match(/@font-face\s*\{[^}]+\}/)?.[0]
-  assert.match(face, /url\("lazygit\/fonts\/Yozai-Regular\.ttf"\) format\("truetype"\)/)
+  assert.ok(face?.includes(`url("${workbenchFont().url}") format("truetype")`))
   assert.match(face, /font-display: swap/)
   assert.doesNotMatch(face, /https?:|data:/)
   assert.match(css, /\.gg-diff-placeholder \{[^}]*font-family: var\(--gg-font-family\);[^}]*color: var\(--gg-text-secondary\)/)
