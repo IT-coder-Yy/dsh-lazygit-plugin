@@ -744,6 +744,7 @@ interface SyncTabProps extends RepositoryTabProps {}
 
       React.useEffect(() => {
         const refresh = () => {
+          if (stateRequestRef.current.controller) return
           const request = beginTrackedRequest(stateRequestRef)
           rpc({ action: 'state', sessionId }, request.signal)
             .then((res) => {
@@ -757,6 +758,9 @@ interface SyncTabProps extends RepositoryTabProps {}
             })
             .catch((error) => {
               if (isTrackedRequestCurrent(stateRequestRef, request) && !isAbortError(error)) setPending(false)
+            })
+            .finally(() => {
+              if (isTrackedRequestCurrent(stateRequestRef, request)) stateRequestRef.current.controller = null
             })
         }
         refresh()
@@ -2040,6 +2044,7 @@ interface SyncTabProps extends RepositoryTabProps {}
       }, [pendingAnalysis?.proposalId, pendingAnalysis?.status, shellFailure])
       React.useEffect(() => {
         const check = () => {
+          if (proposalStateRequestRef.current.controller) return
           const request = beginTrackedRequest(proposalStateRequestRef)
           rpc({ action: 'state', sessionId: props.sessionId }, request.signal)
             .then((response) => {
@@ -2070,7 +2075,14 @@ interface SyncTabProps extends RepositoryTabProps {}
                 })
               } else setPendingAnalysis(null)
             })
-            .catch((error) => { if (!isAbortError(error)) setChat((active: AnyRecord) => ({ ...active, error: '读取分析状态失败：' + errorText(error) })) })
+            .catch((error) => {
+              if (isTrackedRequestCurrent(proposalStateRequestRef, request) && !isAbortError(error)) {
+                setChat((active: AnyRecord) => ({ ...active, error: '读取分析状态失败：' + errorText(error) }))
+              }
+            })
+            .finally(() => {
+              if (isTrackedRequestCurrent(proposalStateRequestRef, request)) proposalStateRequestRef.current.controller = null
+            })
         }
         check()
         if (props.intervalFn) {
