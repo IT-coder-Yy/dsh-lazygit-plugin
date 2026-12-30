@@ -898,6 +898,10 @@ interface SyncTabProps extends RepositoryTabProps {}
       return React.createElement('code', { className: 'gg-diff-content' }, renderDiff(diff))
     }
 
+    function renderDiffPlaceholder(message: string) {
+      return React.createElement('span', { className: 'gg-diff-placeholder' }, message)
+    }
+
     function renderReviewSurface(diff: string) {
       return React.createElement('div', { className: 'gg-review-blocks' }, renderReview(diff))
     }
@@ -1231,7 +1235,7 @@ interface SyncTabProps extends RepositoryTabProps {}
               : selected && reviewMode === 'review'
               ? React.createElement('div', { className: 'gg-review' }, renderReviewSurface(diff))
               : React.createElement('pre', { className: 'gg-pre gg-diff-code' },
-                selected ? renderRawDiffSurface(diff) : React.createElement('span', { className: 'gg-diff-placeholder' }, t('尚未选择文件。')),
+                selected ? renderRawDiffSurface(diff) : renderDiffPlaceholder(t('尚未选择文件。')),
               ),
           ),
         ) : renderLoadingState(t('正在读取仓库状态')),
@@ -1675,7 +1679,7 @@ interface SyncTabProps extends RepositoryTabProps {}
             commitDiff ? React.createElement(React.Fragment, null,
               commitDiff.truncated ? React.createElement('div', { className: 'gg-riskline' }, t('Diff 过长，已截断为前 300,000 个字符。')) : null,
               React.createElement('pre', { className: 'gg-pre gg-diff-code gg-commit-diff' },
-                commitDiff.diff ? renderRawDiffSurface(commitDiff.diff) : React.createElement('span', { className: 'gg-diff-placeholder' }, t('没有可显示的差异。')),
+                commitDiff.diff ? renderRawDiffSurface(commitDiff.diff) : renderDiffPlaceholder(t('没有可显示的差异。')),
               ),
             ) : null,
           ) : null,
