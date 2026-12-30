@@ -360,7 +360,7 @@ export class GitRepositoryService {
   async getBranches(workdir: string, signal?: AbortSignal, sandboxPolicy?: unknown): Promise<ActionResult<RepositoryReferences>> {
     const topLevel = await this.getTopLevel(workdir, signal, sandboxPolicy)
     if (!topLevel.ok) return topLevel
-    const branchFormat = '%(HEAD)%09%(refname:lstrip=2)%09%(upstream:short)'
+    const branchFormat = '%(HEAD)%09%(refname:lstrip=2)%09%(upstream:short)%09%(upstream:remotename)'
     const referenceFormat = '%(refname)%09%(refname:short)%09%(objectname:short)%09%(*objectname:short)%09%(subject)'
     const [branchResult, referenceResult] = await Promise.all([
       this.run(workdir, 'git branch --format=' + this.quote(branchFormat), 15_000, 30_000, signal, sandboxPolicy),
@@ -370,8 +370,11 @@ export class GitRepositoryService {
       return errorResult('GIT_FAILED', '无法读取分支和标签', redactAndLimit(outputOf(branchResult) + '\n' + outputOf(referenceResult), 8192))
     }
     const branches = (branchResult.stdout?.text ?? '').split('\n').filter(Boolean).map((line) => {
-      const [head = '', name = '', upstream = ''] = line.split('\t')
-      return { name: redactAndLimit(name, 512), current: head === '*', upstream: redactAndLimit(upstream, 512) }
+      const [head = '', name = '', upstream = '', upstreamRemote = ''] = line.split('\t')
+      return {
+        name: redactAndLimit(name, 512), current: head === '*', upstream: redactAndLimit(upstream, 512),
+        upstreamRemote: redactAndLimit(upstreamRemote.trim(), 512),
+      }
     })
     const remotes: ReferenceSummary[] = []
     const tags: ReferenceSummary[] = []

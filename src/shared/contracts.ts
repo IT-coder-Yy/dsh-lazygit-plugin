@@ -156,6 +156,7 @@ export interface BranchSummary {
   name: string
   current: boolean
   upstream: string
+  upstreamRemote?: string
 }
 
 export interface ReferenceSummary {
