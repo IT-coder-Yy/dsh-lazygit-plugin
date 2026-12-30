@@ -77,6 +77,9 @@ test('Client 注册原生右栏标签、工具栏入口并将分析隔离到侧�
   assert.strictEqual(types[0].id, 'dsh-lazygit-plugin')
   assert.strictEqual(types[0].kind, 'lazygit')
   assert.strictEqual(types[0].title(), 'Git 工作台')
+  const title = registrations.find(({ definition }) => definition.name === 'sidebar.right.pane.tab.title').renderer()
+  assert.strictEqual(title.args[1].className, 'gg-workbench-tab-title')
+  assert.strictEqual(title.args[2], types[0].title())
   const body = registrations.find(({ definition }) => definition.name === 'sidebar.right.pane.tab')
   assert.strictEqual(body.definition.key, types[0].id)
   assert.ok(!registrations.some(({ definition }) => definition.name === 'details'))
@@ -214,17 +217,7 @@ test('Diff 的每个审阅块与原始视图保留完整内容宽度', () => {
   assert.strictEqual(hunk.args[1].className, 'gg-review-hunk')
   assert.strictEqual(hunk.args[2].args[1].className, 'gg-review-content')
 
-  let styleTag
-  global.document = {
-    getElementById: () => null,
-    createElement: () => { styleTag = { textContent: '', remove() {} }; return styleTag },
-    head: { appendChild() {} },
-  }
-  try {
-    clientPlugin.__testing.injectStyles()
-  } finally {
-    delete global.document
-  }
+  const styleTag = workbenchStyles(clientPlugin)
   assert.match(styleTag.textContent, /\.gg-review-content, \.gg-diff-content \{[^}]*width: max-content;[^}]*min-width: 100%; \}/)
   assert.match(styleTag.textContent, /\.gg-review-hunk \{[^}]*max-width: 100%;[^}]*overflow-x: auto;/)
   assert.match(styleTag.textContent, /\.gg-review-line \{[^}]*width: 100%;/)
@@ -258,12 +251,11 @@ test('审阅按真实差异块独立滚动，块间提示与文件名不进入�
   assert.equal(blocks[3].args[2], '⌄ 7 行未修改内容（由 Git 省略）')
 })
 
-test('Git 工作台保留官方黑白背景和按钮，内容状态保留语义色，按压不移动文字', () => {
-  const clientPlugin = loadClientPlugin()
-  let styleTag
+function workbenchStyles(clientPlugin = loadClientPlugin()) {
+  const styleTag = { textContent: '', remove() {} }
   global.document = {
     getElementById: () => null,
-    createElement: () => { styleTag = { textContent: '', remove() {} }; return styleTag },
+    createElement: () => styleTag,
     head: { appendChild() {} },
   }
   try {
@@ -271,7 +263,23 @@ test('Git 工作台保留官方黑白背景和按钮，内容状态保留语义�
   } finally {
     delete global.document
   }
+  return styleTag
+}
 
+test('工作台、入口和原生标签使用离线悠哉字体，代码、命令和冲突编辑器保留等宽字体', () => {
+  const css = workbenchStyles().textContent
+  const face = css.match(/@font-face\s*\{[^}]+\}/)?.[0]
+  assert.match(face, /url\("lazygit\/fonts\/Yozai-Regular\.ttf"\) format\("truetype"\)/)
+  assert.match(face, /font-display: swap/)
+  assert.doesNotMatch(face, /https?:|data:/)
+  assert.match(css, /\.gg-diff-placeholder \{[^}]*font-family: var\(--gg-font-family\);[^}]*color: var\(--gg-text-secondary\)/)
+  assert.match(css, /\.gg-workbench, \.gg-dock, \.gg-workbench-action\.gg-btn, \.gg-workbench-tab-title \{[^}]*"LazyGit Yozai", var\(--dsw-font-family,[^}]*font-family: var\(--gg-font-family\)/)
+  assert.match(css, /\.gg-workbench code, \.gg-workbench pre,[^{}]*\.gg-command-code, \.gg-review, \.gg-diff-code, \.gg-stepcode \{[^}]*font-family: ui-monospace/)
+  assert.match(css, /\.gg-conflict-code, \.gg-conflict-editor, \.gg-conflict-gutter \{[^}]*font: [^;]*monospace/)
+})
+
+test('Git 工作台保留官方黑白背景和按钮，内容状态保留语义色，按压不移动文字', () => {
+  const styleTag = workbenchStyles()
   assert.match(styleTag.textContent, /\.gg-workbench, \.gg-dock, \.gg-workbench-action \{[^}]*--gg-accent: var\(--dsw-alias-brand-primary/)
   assert.match(styleTag.textContent, /--gg-bg: var\(--dsw-alias-bg-base/)
   assert.match(styleTag.textContent, /--gg-primary: var\(--dsw-alias-button-primary-fill/)
@@ -283,18 +291,7 @@ test('Git 工作台保留官方黑白背景和按钮，内容状态保留语义�
 })
 
 test('工作台标题线、命令日志高度和变更页双栏边界使用修正后的布局', () => {
-  const clientPlugin = loadClientPlugin()
-  let styleTag
-  global.document = {
-    getElementById: () => null,
-    createElement: () => { styleTag = { textContent: '', remove() {} }; return styleTag },
-    head: { appendChild() {} },
-  }
-  try {
-    clientPlugin.__testing.injectStyles()
-  } finally {
-    delete global.document
-  }
+  const styleTag = workbenchStyles()
 
   assert.match(styleTag.textContent, /\.gg-workbench-head \{[^}]*min-height: 75px;/)
   assert.match(styleTag.textContent, /\.gg-command-log \{[^}]*min-height: 110px;[^}]*max-height: 210px;/)
@@ -303,14 +300,7 @@ test('工作台标题线、命令日志高度和变更页双栏边界使用修�
 })
 
 test('工作台使用原生容器宽高，不修改宿主列布局或隐藏其他面板', () => {
-  const clientPlugin = loadClientPlugin()
-  let styleTag
-  global.document = {
-    getElementById: () => null,
-    createElement: () => { styleTag = { textContent: '', remove() {} }; return styleTag },
-    head: { appendChild() {} },
-  }
-  try { clientPlugin.__testing.injectStyles() } finally { delete global.document }
+  const styleTag = workbenchStyles()
   assert.match(styleTag.textContent, /\.gg-workbench \{[^}]*position: relative;[^}]*width: 100%; height: 100%;/)
   assert.doesNotMatch(styleTag.textContent, /data-lazygit-workbench|data-side=|gg-workbench-resize/)
 })
@@ -993,6 +983,7 @@ test('变更文件暂存、取消暂存后跟随 Diff 分组，提交后清空�
     lateDiff()
     await ui.render(); await ui.render()
     assert.equal(title(), '选择文件以查看差异')
+    assert.ok(ui.nodes().some(node => node.args[1]?.className === 'gg-diff-placeholder' && node.args[2] === '尚未选择文件。'))
     assert.ok(!ui.nodes().some(node => String(node.args[2]).includes('late stale diff')))
   } finally {
     ui.cleanup()
