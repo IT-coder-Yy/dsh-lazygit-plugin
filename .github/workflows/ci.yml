@@ -78,6 +78,9 @@ jobs:
           node-version: 24.x
       - run: npm ci --include=dev
       - run: npm run build
+      - name: Test Windows local Git transport
+        if: runner.os == 'Windows'
+        run: node --test test/local-remote.test.js
       - name: Enable real browser checks for DSH 0.3 and 0.4
         if: runner.os == 'Linux' && (startsWith(matrix.dsh-version, '0.3.') || startsWith(matrix.dsh-version, '0.4.'))
         run: |
