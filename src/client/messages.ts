@@ -23,6 +23,8 @@ export const english: Record<string, string> = {
   '待确认': 'Awaiting confirmation',
   '请求失败': 'Request failed',
   '请重新登录 DSH 后重试': 'Sign in to DSH again and retry',
+  '读取分析状态失败：请重新登录 DSH 后重试': 'Failed to read analysis status: Sign in to DSH again and retry',
+  '上下文同步失败：请重新登录 DSH 后重试': 'Context sync failed: Sign in to DSH again and retry',
   'DSH 拒绝了 Git 工作台的访问请求': 'DSH denied access to the Git workbench',
   'Git 工作台请求失败（HTTP {0}）': 'Git workbench request failed (HTTP {0})',
   '（无错误输出）': '(No error output)',

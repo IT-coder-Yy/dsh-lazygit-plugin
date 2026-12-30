@@ -50,17 +50,24 @@ test('工作台与 Git 助手请求保留部署路径前缀和取消信号', asy
   } finally { global.fetch = previous }
 })
 
-test('新版 DSH 在路由前返回纯文本错误时显示本地化消息，保留原有 JSON 错误', async (t) => {
+test('新旧 DSH 登录失效显示相同的双语提示，保留其他 JSON 错误', async (t) => {
   const { rpc, messageText, setLanguage } = loadClientPlugin().__testing
   const request = { action: 'state', sessionId: 'main' }
   const legacy = { ok: false, error: 'forbidden' }
+  const expired = { ok: false, error: 'unauthorized' }
   const responses = [401, 403, 503].map(status => new Response('private server details', { status }))
-  responses.push(Response.json(legacy, { status: 403 }))
+  responses.push(Response.json(legacy, { status: 403 }), Response.json(expired, { status: 401 }),
+    Response.json(expired), Response.json(legacy, { status: 401 }))
   t.mock.method(global, 'fetch', async () => responses.shift())
   await assert.rejects(rpc(request), /请重新登录 DSH 后重试/)
   await assert.rejects(rpc(request), /DSH 拒绝了 Git 工作台的访问请求/)
   setLanguage('en')
   await assert.rejects(rpc(request), error => messageText(error.message) === 'Git workbench request failed (HTTP 503)')
+  assert.deepStrictEqual(await rpc(request), legacy)
+  await assert.rejects(rpc(request), error => error.message === '请重新登录 DSH 后重试'
+    && messageText(error.message) === 'Sign in to DSH again and retry'
+    && messageText('读取分析状态失败：' + error.message) === 'Failed to read analysis status: Sign in to DSH again and retry')
+  assert.deepStrictEqual(await rpc(request), expired)
   assert.deepStrictEqual(await rpc(request), legacy)
 })
 
