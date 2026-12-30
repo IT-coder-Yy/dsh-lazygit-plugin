@@ -77,13 +77,22 @@ function retryLocal({ args, remote }) {
   fs.mkdirSync(folder);
   try {
     fs.writeFileSync(file, '#!/usr/bin/node\n(' + connect.toString() + ')()\n', { flag: 'wx', mode: 0o600 });
-    const output = execGit(['-c', 'remote.' + remote + '.vcs=' + name, ...args], { ...options, env });
+    // Only the final transport may truncate diagnostics. Keep the Git exit code.
+    const output = execGit(['-c', 'remote.' + remote + '.vcs=' + name, ...args],
+      { env, encoding: 'utf8', maxBuffer: 16 * 1024, keepStatus: true });
     return { exitCode: 0, stdout: { text: output }, stderr: { text: '' } };
   } catch (e) {
     if (e.status !== undefined) return { exitCode: e.status ?? -1, stdout: { text: e.stdout }, stderr: { text: e.stderr } };
     throw e;
   } finally {
-    try { fs.unlinkSync(file); } finally { fs.rmdirSync(folder); }
+    // Retry cleanup only. A cleanup error must never replace the transport result.
+    const cleanup = () => {
+      if (fs.existsSync(file)) fs.unlinkSync(file);
+      fs.rmdirSync(folder);
+    };
+    try { cleanup(); } catch {
+      try { cleanup(); } catch { console.warn('Git 临时助手清理失败'); }
+    }
   }
 }
 try {

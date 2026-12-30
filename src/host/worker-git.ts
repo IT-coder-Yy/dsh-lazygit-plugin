@@ -7,7 +7,7 @@ export function gitWorkerPrelude(windowsWorkspace: boolean): string {
   // DSH's Windows sandbox blocks libuv named pipes. Use the session's private
   // temp directory and unlink each file before putting any Git data in it.
   return String.raw`
-function execGit(args, { env, input, encoding, maxBuffer }) {
+function execGit(args, { env, input, encoding, maxBuffer, keepStatus }) {
   const fs = require('node:fs');
   const fds = [];
   const open = () => {
@@ -36,11 +36,16 @@ function execGit(args, { env, input, encoding, maxBuffer }) {
     });
     if (result.error) throw result.error;
     const stdout = read(out), stderr = read(err);
-    if (overflow) throw Object.assign(new Error('Git 输出超出限制'), { code: 'ENOBUFS', stdout, stderr });
+    if (overflow && !keepStatus) throw Object.assign(new Error('Git 输出超出限制'), { code: 'ENOBUFS', stdout, stderr });
     if (result.status !== 0) throw Object.assign(new Error('Git 执行失败'), { status: result.status, signal: result.signal, stdout, stderr });
     return stdout;
   } finally {
-    for (const fd of fds) fs.closeSync(fd);
+    for (const fd of fds) {
+      try { fs.closeSync(fd); } catch (error) {
+        if (!keepStatus) throw error;
+        console.warn('Git 临时文件关闭失败');
+      }
+    }
   }
 }
 `
