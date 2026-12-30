@@ -2554,6 +2554,7 @@ interface SyncTabProps extends RepositoryTabProps {}
         t, messageText, setLanguage, getLanguage, useLanguage,
         rpc, openSideChat,
         GitDock,
+        GitWorkbenchAction,
         GitWorkbenchPanel,
         GitChangesTab,
         GitSyncTab,

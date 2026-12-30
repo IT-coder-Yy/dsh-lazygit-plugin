@@ -1021,6 +1021,42 @@ test('慢仓库首次读取期间不重复轮询，完成后恢复，关闭时�
   await next
 })
 
+for (const [component, delay] of [['GitWorkbenchPanel', 1200], ['GitWorkbenchAction', 1500]]) {
+  test(component + ' 慢建议请求不被轮询中断，切换会话和卸载仍会取消', async t => {
+    const requests = [], opened = []
+    let poll
+    t.mock.method(global, 'fetch', (_, { signal }) => new Promise((resolve, reject) => requests.push({ signal, resolve, reject })))
+    const ui = stashHarness(null, component)
+    Object.assign(ui.props, {
+      openWorkbench: id => opened.push(id), renderChat: () => null,
+      intervalFn(fn, ms) { assert.equal(ms, delay); poll = fn },
+    })
+    await ui.render()
+    poll(); poll()
+    assert.equal(requests.length, 1)
+    assert.equal(requests[0].signal.aborted, false)
+    requests[0].resolve(Response.json({ ok: true, proposal: { proposalId: 'pending', status: 'pending' } }))
+    await ui.render(); await ui.render()
+    if (component === 'GitWorkbenchPanel') assert.equal(ui.button('建议').args[1]['aria-selected'], true)
+    else assert.deepEqual(opened, [ui.props.sessionId])
+    poll()
+    ui.props.sessionId = 'other'
+    await ui.render()
+    assert.equal(requests[1].signal.aborted, true)
+    requests[1].reject(new Error('旧会话错误'))
+    await ui.render(); await ui.render()
+    assert.ok(!ui.nodes().some(node => node.args[1]?.role === 'alert'))
+    poll()
+    assert.equal(requests.length, 3)
+    requests[2].reject(new Error('暂时离线'))
+    await ui.render()
+    poll()
+    assert.equal(requests.length, 4)
+    ui.cleanup()
+    assert.equal(requests[3].signal.aborted, true)
+  })
+}
+
 test('AI 生成与提交并排；生成中禁用、成功回填、失败保留原文并丢弃迟到响应', async (t) => {
   let files = [], resolveGeneration, calls = 0
   t.mock.method(global, 'fetch', async (_url, options) => {
