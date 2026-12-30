@@ -86,8 +86,11 @@ try {
       method: 'POST', headers: { 'Content-Type': 'application/json', cookie },
       body: JSON.stringify(body), signal: AbortSignal.timeout(90_000),
     })
-    if (response.status !== 200) assert.fail(`${body.action} HTTP ${response.status}: ${await response.text()}`)
-    return response.json()
+    // Response bodies and JSON parser errors can contain credentials.
+    const context = `${body.action} HTTP ${response.status}`
+    if (response.status !== 200) assert.fail(`${context} 请求失败`)
+    try { return await response.json() }
+    catch { assert.fail(`${context} 无法解析 JSON 响应`) }
   }
   const controller = ctx.get('sessionController')
   const workspace = process.env.DSH_BROWSER_DIR && ctx.get('workspaceController')
@@ -107,7 +110,7 @@ try {
   }
   const openChat = async () => {
     const chat = await action('side-chat')
-    assert.equal(chat.ok, true, JSON.stringify(chat))
+    assert.ok(chat?.ok === true, 'side-chat 创建侧聊失败')
     assert.notEqual(chat.sessionId, sessionId)
     const child = await controller.resolveAgent(chat.sessionId)
     assert.ifError(child.error)
@@ -116,13 +119,13 @@ try {
   const ptcChat = agent.ctx.get('agentPresets')?.composedPreset?.(agent.ctx) === 'ptc' ? await openChat() : undefined
   const tool = async (name, args = {}, caller = ptcChat ? ptcChat.child.agent : agent) => {
     const result = await invokeTool(name, args, caller)
-    assert.equal(result.isError, false, JSON.stringify(result))
-    assert.equal(result.value.ok, true, JSON.stringify(result.value))
+    assert.ok(result?.isError === false, `${name} 工具调用失败`)
+    assert.ok(result.value?.ok === true, `${name} 工具返回失败`)
     return result.value
   }
   const data = async (name, extra) => {
     const result = await action(name, extra)
-    assert.equal(result.ok, true, name + ' ' + JSON.stringify(result))
+    assert.ok(result?.ok === true, `${name} 操作失败`)
     return result.data
   }
   assert.equal(resolve((await data('get-summary')).topLevel), repo)
@@ -171,20 +174,20 @@ try {
     const allowed = ['git_propose', 'git_repo_state', 'git_diff', 'read', 'read_image']
     for (const name of new Set(['bash', 'pwsh', 'write', 'run_code', ...tools.filter(name => !allowed.includes(name))])) {
       const denial = guards.checkGuards({ name, agent: child.agent })
-      assert.match(denial?.reason ?? denial, /点击执行/, name)
+      assert.ok(/点击执行/.test(denial?.reason ?? denial), name)
     }
   } else if (tools.includes('subagent')) {
     // Older registries expose no separate guard check. Empty arguments cannot start a task.
     const denied = await invokeTool('subagent', {}, child.agent)
     assert.equal(denied.isError, true)
-    assert.match(JSON.stringify(denied), /点击执行/)
+    assert.ok(/点击执行/.test(JSON.stringify(denied)), '子智能体应要求点击执行')
   }
   assert.equal(resolve((await tool('git_repo_state', {}, child.agent)).topLevel), repo)
   const entry = ctx.get('clientModules').graph().entries.find(item => item.id === 'dsh-lazygit-plugin')
   assert.ok(entry, '客户端应进入真实 DSH 模块加载图')
   const bundle = await fetch(new URL(entry.url, base), { headers: { cookie } })
   assert.equal(bundle.status, 200)
-  assert.match(await bundle.text(), /dsh-lazygit-plugin/)
+  assert.ok((await bundle.text()).includes('dsh-lazygit-plugin'), '客户端模块内容不匹配')
   const directories = ctx.get('workingDirectory')
   if (!['0.2.0-rc.1', '0.2.0-rc.2', '0.2.1-alpha.1'].includes(version)) assert.ok(directories, '新版工作目录服务应正常加载')
   if (directories) {
