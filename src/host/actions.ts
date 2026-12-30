@@ -303,11 +303,20 @@ async function dispatchProposalAction(
     return { status: 200, data: { ok: true } }
   }
 
+  // An explicit command workdir may differ from the session's original directory.
+  const currentContext = async (proposal: StoredProposal) => {
+    const context = await dependencies.repositoryContext(sessionId)
+    return context?.workdir === (proposal.sessionWorkdir ?? proposal.workdir) ? context : null
+  }
+  const stale = { status: 200, data: { ok: false, error: '会话工作目录已变化，此建议已失效；请重新生成建议' } }
+
   if (action === 'state') {
-    const proposal = dependencies.latestPending(sessionId)
+    let proposal = dependencies.latestPending(sessionId)
+    const context = proposal?.status === 'pending' ? await currentContext(proposal) : null
+    if (proposal?.status === 'pending' && !context) proposal = null
     const chat = await dependencies.chatStatus?.(sessionId, Number(proposal?.analysisRequestedAt) || 0)
-    if (proposal && proposal.status === 'pending' && proposal.copied === true && proposal.fingerprint) {
-      const verification = await dependencies.verifyProposal(dependencies.shell, proposal, await dependencies.resolveExecutionPolicy(sessionId))
+    if (context && proposal?.status === 'pending' && proposal.copied === true && proposal.fingerprint) {
+      const verification = await dependencies.verifyProposal(dependencies.shell, proposal, context.policy)
       if (verification.verified) {
         proposal.verified = true
         proposal.status = 'verified'
@@ -334,7 +343,9 @@ async function dispatchProposalAction(
     if (!proposal) return { status: 200, data: { ok: false, error: '找不到该提议' } }
     if (proposal.status !== 'pending') return { status: 200, data: { ok: false, error: '该提议已不再等待执行' } }
     if (proposal.risk === 'hard' && body.confirm !== true) return { status: 200, data: { ok: false, error: '高风险操作：请先勾选“我已了解风险”再复制' } }
-    const policy = await dependencies.resolveExecutionPolicy(sessionId)
+    const context = await currentContext(proposal)
+    if (!context) return stale
+    const { policy } = context
     proposal.fingerprint = await dependencies.captureFingerprint(dependencies.shell, proposal.workdir, policy)
     proposal.baselineFailed = await dependencies.runChecks(dependencies.shell, proposal.workdir, deriveChecks(proposal.steps.map((step) => step.command)), policy)
     proposal.copied = true
@@ -346,10 +357,12 @@ async function dispatchProposalAction(
     const proposal = dependencies.findProposal(sessionId, body.proposalId)
     if (!proposal) return { status: 200, data: { ok: false, error: '找不到该提议' } }
     if (proposal.status !== 'pending') return { status: 200, data: { ok: false, changed: false, verified: false, partial: false, message: '该提议已不再等待手动验证', changedState: '' } }
+    const context = await currentContext(proposal)
+    if (!context) return stale
     if (proposal.copied !== true || !proposal.fingerprint) {
       return { status: 200, data: { ok: true, changed: false, verified: false, partial: false, message: '尚未复制命令或缺少对比基线', changedState: '' } }
     }
-    const verification = await dependencies.verifyProposal(dependencies.shell, proposal, await dependencies.resolveExecutionPolicy(sessionId))
+    const verification = await dependencies.verifyProposal(dependencies.shell, proposal, context.policy)
     if (verification.verified) {
       proposal.verified = true
       proposal.status = 'verified'

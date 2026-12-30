@@ -284,7 +284,7 @@ test('HTTP 路由严格按 sessionId 隔离提议', async () => {
   const propose = registered.find((definition) => definition.name === 'git_propose')
   const proposal = await propose.execute(
     { intent: '查看状态', command: 'git status', explanation: '只读' },
-    { agent: { id: 'http-session-a' }, signal: new AbortController().signal },
+    { agent: agents.get('http-session-a'), signal: new AbortController().signal },
   )
   const own = await callHttp(route.handler, { action: 'state', sessionId: 'http-session-a' })
   const other = await callHttp(route.handler, { action: 'state', sessionId: 'http-session-b' })
@@ -296,7 +296,7 @@ test('HTTP 路由严格按 sessionId 隔离提议', async () => {
 
   const hard = await propose.execute(
     { intent: '清理文件', command: 'git clean -fd', explanation: '删除未跟踪文件' },
-    { agent: { id: 'http-session-hard' }, signal: new AbortController().signal },
+    { agent: agents.get('http-session-hard'), signal: new AbortController().signal },
   )
   const copyWithoutConfirm = await callHttp(route.handler, { action: 'mark-copied', sessionId: 'http-session-hard', proposalId: hard.proposalId })
   const copyWithConfirm = await callHttp(route.handler, { action: 'mark-copied', sessionId: 'http-session-hard', proposalId: hard.proposalId, confirm: true })
