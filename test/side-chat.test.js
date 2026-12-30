@@ -237,7 +237,20 @@ test('Windows 信号管道故障只注入反馈，手动分析才唤醒助手且
   assert.match(child.inbox.nextStep[0].content[0].text, /WINDOWS_SIGNAL_PIPE/)
   assert.equal(child.inbox.nextTurn.length, 0)
 
+  proposal.analysisCancelledAt = 123
+  child.status = 'running'
+  assert.equal(await f.service.requestAnalysis(proposal, persist, true), false)
+  child.status = 'idle'
+  child.inbox.nextTurn.push({ role: 'user' })
+  assert.equal(await f.service.requestAnalysis(proposal, persist, true), false)
+  assert.equal(proposal.analysisCancelledAt, 123)
+  assert.equal(proposal.analysisRequestedAt, undefined)
+  assert.deepEqual(child.inbox.nextTurn, [{ role: 'user' }])
+  delete child.inbox.nextTurn
+  assert.equal((await f.service.status('main')).running, false)
+  child.followup = message => { (child.inbox.nextTurn ??= []).push(message) }
   await f.service.requestAnalysis(proposal, persist, true)
+  assert.equal(proposal.analysisCancelledAt, undefined)
   assert.ok(proposal.analysisRequestedAt)
   assert.equal(child.inbox.nextTurn.length, 1)
   const prompt = child.inbox.nextTurn[0].content[0].text

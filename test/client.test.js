@@ -1452,12 +1452,14 @@ test('压缩合并可完成或中止，存在冲突时阻止完成，中止必�
 test('Windows 同步时 sh.exe 初始化错误直接提示，轮询恢复不自动分析，手动分析后显示新回复', async t => {
   const failure = { code: 'WINDOWS_SIGNAL_PIPE', command: 'git push origin main', message: 'push failed', stderr: 'Win32 error 5' }
   const requests = []
+  const raced = Promise.withResolvers()
   let poll, proposal = null
   let chat = { running: false, reply: '上一条回复', error: '上一次错误' }
   t.mock.method(global, 'fetch', async (_, options) => {
     const request = JSON.parse(options.body)
     if (request.action === 'state') return { json: async () => ({ ok: true, proposal, chat }) }
     requests.push(request)
+    if (requests.length === 1) return raced.promise
     return { json: async () => ({ ok: true }) }
   })
   const ui = stashHarness(null, 'GitWorkbenchPanel')
@@ -1476,25 +1478,41 @@ test('Windows 同步时 sh.exe 初始化错误直接提示，轮询恢复不自�
   assert.ok(ui.button('重新分析'))
 
   proposal = { proposalId: 'restored', status: 'failed', needsAgentAnalysis: true, failure: { ...failure, code: 'WINDOWS_MSYS_INIT', stderr: '0xC0000022' } }
+  chat.running = true
   poll(); await ui.render(); await ui.render()
   assert.match(text(), /Windows 沙箱.*sh\.exe.*MSYS/)
+  assert.match(text(), /Git 助手正忙/)
+  assert.equal(ui.button('重新分析').args[1].disabled, true)
+  assert.ok(!ui.button('取消分析'))
   ui.button('EN').args[1].onClick()
   poll(); await ui.render(); await ui.render()
   assert.match(text(), /Windows sandbox.*sh\.exe.*MSYS/)
+  assert.match(text(), /Git assistant is busy/)
   assert.doesNotMatch(text(), /signal pipe/)
   assert.match(text(), /local directory.*HTTP.*system terminal/)
   assert.doesNotMatch(text(), /上一条回复|上一次错误/)
   assert.deepEqual(requests, [])
+  chat.running = false
+  poll(); await ui.render(); await ui.render()
+  assert.equal(ui.button('Retry analysis').args[1].disabled, false)
+  ui.button('Retry analysis').args[1].onClick()
+  await ui.render()
+  assert.ok(!ui.button('Cancel analysis'))
+  raced.resolve(Response.json({ ok: false, error: 'Git 助手正忙，请稍后重新分析。' }))
+  await ui.render(); await ui.render()
+  assert.match(text(), /Git assistant is busy/)
+  assert.ok(!ui.button('Cancel analysis'))
   ui.button('Retry analysis').args[1].onClick()
   await ui.render(); await ui.render()
-  assert.deepEqual(requests, [{ action: 'request-analysis', sessionId: ui.props.sessionId, proposalId: 'restored', retry: true }])
+  const retry = { action: 'request-analysis', sessionId: ui.props.sessionId, proposalId: 'restored', retry: true }
+  assert.deepEqual(requests, [retry, retry])
   assert.doesNotMatch(text(), /上一条回复|上一次错误/)
   proposal.analysisRequestedAt = Date.now()
   chat = { running: false, reply: '手动分析结果' }
   poll(); await ui.render(); await ui.render()
   assert.match(text(), /手动分析结果/)
   assert.doesNotMatch(text(), /Windows sandbox/)
-  assert.equal(requests.length, 1)
+  assert.equal(requests.length, 2)
 })
 
 test('建议页聊天默认折叠，错误自动分析一次，展示追问，取消后不重启并允许重试', async t => {
@@ -1506,10 +1524,16 @@ test('建议页聊天默认折叠，错误自动分析一次，展示追问，�
     useEffect(effect, deps = []) { const i = cursor++, before = slots[i]; if (!before || deps.some((x, n) => !Object.is(x, before.deps[n]))) effects.push(() => { before?.cleanup?.(); slots[i] = { deps, cleanup: effect() } }) },
   }).__testing.GitWorkbenchPanel
   const proposal = { proposalId: 'failure-ui', status: 'failed', needsAgentAnalysis: true, failure: { command: 'git switch missing', message: 'invalid reference' } }
+  const automatic = Promise.withResolvers()
   let running = false, reply = ''
   t.mock.method(global, 'fetch', async (_, options) => {
     const request = JSON.parse(options.body); requests.push(request)
-    if (request.action === 'request-analysis') { proposal.analysisRequestedAt = Date.now(); delete proposal.analysisCancelledAt; running = true }
+    if (request.action === 'request-analysis') {
+      proposal.analysisRequestedAt = Date.now()
+      delete proposal.analysisCancelledAt
+      running = true
+      if (!request.retry) return automatic.promise
+    }
     if (request.action === 'cancel-analysis') { proposal.analysisCancelledAt = Date.now(); running = false; reply = '' }
     return { json: async () => request.action === 'state' ? { ok: true, proposal, chat: { running, reply } } : { ok: true } }
   })
@@ -1522,6 +1546,7 @@ test('建议页聊天默认折叠，错误自动分析一次，展示追问，�
     assert.equal(requests.filter(r => r.action === 'request-analysis').length, 1)
     assert.equal(nodes(tree).find(n => n.args[0] === 'chat').args[1].hidden, true)
     assert.ok(button('取消分析'))
+    automatic.resolve(Response.json({ ok: true }))
     poll(); await render(); await render()
     assert.equal(requests.filter(r => r.action === 'request-analysis').length, 1)
     button('取消分析').args[1].onClick(); await render(); poll(); await render(); await render()
