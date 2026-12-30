@@ -2,7 +2,7 @@ import { conflictWorkerCommand } from './conflict-worker'
 import { createStashCommand } from './stash-worker'
 import { proposalSnapshotCommand } from './proposal-snapshot'
 import { gitWorkerPrelude } from './worker-git'
-import { localRemoteScript } from './local-remote'
+import { localRemoteScript, validRemoteName } from './local-remote'
 import type {
   ActionErrorCode,
   ActionFailureReason,
@@ -141,16 +141,6 @@ function validBranchName(name: unknown): name is string {
     && !name.startsWith('-')
     && !name.startsWith('.')
     && !name.endsWith('.')
-    && !name.includes('..')
-    && !name.includes('@{')
-    && !name.endsWith('.lock')
-}
-
-function validRemoteName(name: unknown): name is string {
-  return typeof name === 'string'
-    && name.length > 0
-    && name.length <= 255
-    && /^[A-Za-z0-9][A-Za-z0-9._/-]*$/.test(name)
     && !name.includes('..')
     && !name.includes('@{')
     && !name.endsWith('.lock')

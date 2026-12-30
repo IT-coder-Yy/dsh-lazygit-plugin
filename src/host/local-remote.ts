@@ -1,5 +1,11 @@
+export function validRemoteName(name: unknown): name is string {
+  return typeof name === 'string' && /^[A-Za-z0-9][A-Za-z0-9._/-]{0,254}$/.test(name)
+    && !name.includes('..') && !name.endsWith('.lock')
+}
+
 // Runs with gitWorkerPrelude inside the same Windows workspace-write sandbox.
 export const localRemoteScript = String.raw`
+const validRemoteName = ${validRemoteName.toString()};
 // Git for Windows starts MSYS sh even for a local file transport. A connect
 // helper hands the same pipes to native Git, still inside DSH's sandbox.
 function connect() {
@@ -38,7 +44,7 @@ function retryLocal({ args, remote }) {
   }
   const push = args[0] === 'push';
   if (!remote) remote = git('branch', '--list', '--format=%(' + (push ? 'push' : 'upstream') + ':remotename)', '--', git('branch', '--show-current'));
-  if (!/^[A-Za-z0-9][A-Za-z0-9._/-]{0,254}$/.test(remote) || remote.includes('..')) return;
+  if (!validRemoteName(remote)) return;
   if (!['user', 'always'].includes(config('protocol.file.allow') ?? config('protocol.allow') ?? 'user')) return;
   if (['vcs', 'uploadpack', 'receivepack'].some(k => config('remote.' + remote + '.' + k) !== undefined)) return;
   const fetchURL = git('remote', 'get-url', '--all', '--', remote);
