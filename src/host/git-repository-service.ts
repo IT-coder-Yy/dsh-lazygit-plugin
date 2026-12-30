@@ -2,6 +2,7 @@ import { conflictWorkerCommand } from './conflict-worker'
 import { createStashCommand } from './stash-worker'
 import { proposalSnapshotCommand } from './proposal-snapshot'
 import { gitWorkerPrelude } from './worker-git'
+import { localRemoteScript } from './local-remote'
 import type {
   ActionErrorCode,
   ActionFailureReason,
@@ -36,7 +37,7 @@ export type {
   StashSummary,
   SyncState,
 } from '../shared/contracts'
-import { quotePowerShellArg, quoteShellArg, redactAndLimit, redactSecrets } from './command-policy'
+import { parseCommand, quotePowerShellArg, quoteShellArg, redactAndLimit, redactSecrets } from './command-policy'
 
 export interface GitRunResult {
   exitCode: number | null
@@ -153,6 +154,34 @@ function validRemoteName(name: unknown): name is string {
     && !name.includes('..')
     && !name.includes('@{')
     && !name.endsWith('.lock')
+}
+
+export function windowsShellFailure(output: string): string | undefined {
+  const cause = /(?:^|[\\/])sh\.exe: \*{3} fatal error - (.+)/im.exec(output)?.[1]
+  if (!cause) return
+  if (/^couldn't create signal pipe, Win32 error 5\b/i.test(cause)) return 'WINDOWS_SIGNAL_PIPE'
+  if (/^NtCreateDirectoryObject\(\\BaseNamedObjects\\msys-[\w.-]+\): 0xC0000022\b/i.test(cause)) return 'WINDOWS_MSYS_INIT'
+}
+
+function localTransportRetry(command: string, result: GitRunResult): WorkerCommand | undefined {
+  // Never replay a partial push, hook failure, timeout or interrupted operation.
+  if (result.timedOut || result.aborted || result.signal || result.stdout?.text?.trim()) return
+  const [first = '', fatal = '', ...rest] = (result.stderr?.text ?? '').trim().split(/\r?\n/)
+  if (!windowsShellFailure(first) || !/^(?:\d+ \[main\] sh \(\d+\) )?(?:[a-z]:[\\/].*[\\/])?sh\.exe:/i.test(first)) return
+  if (!/^fatal: (?:Could not read from remote repository\.|无法读取远程仓库。)$/.test(fatal)) return
+  if (rest.length && !['\nPlease make sure you have the correct access rights\nand the repository exists.',
+    '\n请确认您有正确的访问权限并且仓库存在。'].includes(rest.join('\n'))) return
+  // Only replay simple sync commands whose PowerShell arguments round-trip unchanged.
+  if (/''|[\u2018-\u201b]/.test(command)) return
+  const parsed = parseCommand(command)
+  if (!parsed.ok || !['fetch', 'pull', 'push'].includes(parsed.subcommand)) return
+  const args = parsed.args.slice(1)
+  const offset = (args[0] === 'pull' && args[1] === '--ff-only')
+    || (args[0] === 'push' && (args[1] === '-u' || args[1] === '--set-upstream')) ? 2 : 1
+  const [remote, branch, extra] = args.slice(offset)
+  if (extra !== undefined || (remote !== undefined && !validRemoteName(remote))
+    || (branch !== undefined && !validBranchName(branch))) return
+  return { script: localRemoteScript, input: { args, remote: remote ?? '' } }
 }
 
 function conflictCount(files: RepositoryFile[]): number {
@@ -280,7 +309,15 @@ export class GitRepositoryService {
     try {
       const execution = typeof command === 'string' ? { command } : this.workerCommand(command, sandboxPolicy)
       const specification = this.shell.resolve({ ...execution, workdir, timeoutMs, stdoutMaxBytes, signal, ...(sandboxPolicy ? { sandboxPolicy } : {}) })
-      return await runShell(this.shell, specification)
+      const result = await runShell(this.shell, specification)
+      if ((result.exitCode !== 1 && result.exitCode !== 128) || typeof command !== 'string'
+        || signal?.aborted || !this.isWindowsWorkspace(sandboxPolicy)) return result
+      const retry = localTransportRetry(command, result)
+      if (!retry) return result
+      const worker = await this.run(workdir, retry, timeoutMs, stdoutMaxBytes * 2, signal, sandboxPolicy)
+      if (worker.timedOut || worker.aborted) return worker
+      if (worker.exitCode !== 0 || !worker.stdout?.text?.trim()) return result
+      return JSON.parse(worker.stdout.text) as GitRunResult
     } catch (error) {
       return { exitCode: -1, stderr: { text: error instanceof Error ? error.message : String(error) } }
     }

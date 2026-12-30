@@ -26,6 +26,7 @@ import {
   GitRepositoryService,
   isPowerShell,
   runShell,
+  windowsShellFailure,
   type GitRunResult,
   type ShellService,
 } from './git-repository-service'
@@ -357,6 +358,7 @@ async function executeProposalSteps(shell: ShellService, proposal: StoredProposa
   stepsResult: Array<{ command: string; ok: boolean; exitCode: number }>
 }> {
   let ok = true
+  const repository = new GitRepositoryService(shell)
   const stepsResult: Array<{ command: string; ok: boolean; exitCode: number }> = []
   for (const step of proposal.steps) {
     const validated = validateCommand(step.command)
@@ -369,7 +371,7 @@ async function executeProposalSteps(shell: ShellService, proposal: StoredProposa
     const command = isPowerShell(shell)
       ? 'git ' + validated.args.slice(1).map(quotePowerShellArg).join(' ')
       : validated.normalized
-    const r = await runGit(shell, proposal.workdir, command, 120000, 100000, signal, policy)
+    const r = await repository.run(proposal.workdir, command, 120000, 100000, signal, policy)
     const sok = r.exitCode === 0
     const result: StepExecutionResult = {
       ok: sok,
@@ -407,13 +409,9 @@ function executionError(proposal: StoredProposal | null, error: string): Proposa
 function failureCode(code: string, command: string, output: string, policy: unknown): string {
   if (code !== 'GIT_FAILED' || process.platform !== 'win32'
     || (policy as { mode?: SandboxMode } | undefined)?.mode !== 'workspace-write') return code
-  const cause = /(?:^|[\\/])sh\.exe: \*{3} fatal error - (.+)/im.exec(output)?.[1]
-  if (!cause) return code
   const parsed = parseCommand(command)
   if (!parsed.ok || !['fetch', 'pull', 'push'].includes(parsed.subcommand)) return code
-  if (/^couldn't create signal pipe, Win32 error 5\b/i.test(cause)) return 'WINDOWS_SIGNAL_PIPE'
-  if (/^NtCreateDirectoryObject\(\\BaseNamedObjects\\msys-[\w.-]+\): 0xC0000022\b/i.test(cause)) return 'WINDOWS_MSYS_INIT'
-  return code
+  return windowsShellFailure(output) ?? code
 }
 
 async function executeRegisteredProposal(
