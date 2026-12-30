@@ -6,7 +6,8 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const LIMIT = 48 * 1024;
 const fail = (message, code = 'STATE_CONFLICT') => { throw Object.assign(new Error(message), { code }); };
-const git = (...args) => execGit(args, { encoding: 'utf8', maxBuffer: 8 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_EDITOR: 'true', GIT_SEQUENCE_EDITOR: 'true' } });
+const gitOptions = { encoding: 'utf8', maxBuffer: 8 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_EDITOR: 'true', GIT_SEQUENCE_EDITOR: 'true' } };
+const git = (...args) => execGit(args, gitOptions);
 const hash = value => crypto.createHash('sha256').update(value).digest('hex');
 const exists = file => fs.existsSync(file);
 const gitPath = name => git('rev-parse', '--git-path', name).trim();
@@ -170,7 +171,10 @@ function editCommit() {
   if (input.action === 'amend-message') {
     if (typeof input.message !== 'string' || !input.message.trim() || Buffer.byteLength(input.message) > LIMIT || /[\0\r]/.test(input.message)) fail('提交说明必须是 48 KiB 以内的非空文本，不得包含 NUL 或回车', 'INVALID_ARGUMENT');
     // --only without paths amends the message while preserving the real index.
-    git('commit', '--amend', '--only', '--allow-empty', '--cleanup=verbatim', '-m', input.message);
+    // Match -m's final newline without putting a long message on the Windows command line.
+    const message = input.message.endsWith('\n') ? input.message : input.message + '\n';
+    execGit(['commit', '--amend', '--only', '--allow-empty', '--cleanup=verbatim', '-F', '-'],
+      { ...gitOptions, stdio: 'pipe', input: message });
   } else if (input.action === 'amend-commit') {
     if (!snapshot.staged) fail('没有已暂存的改动，请先暂存需要补充的文件');
     git('commit', '--amend', '--no-edit', '--cleanup=verbatim');
