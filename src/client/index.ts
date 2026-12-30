@@ -405,6 +405,7 @@ interface SyncTabProps extends RepositoryTabProps {}
         .gg-workbench pre:is(.gg-commit-message, .gg-workbench-error, .gg-idletext) {
           font-family: inherit;
         }
+        .gg-workbench-error > code, .gg-stash-message > code { display: block; }
         .gg-review .gg-idletext, .gg-diff-placeholder { font-family: var(--gg-font-family); color: var(--gg-text-secondary); }
         .gg-workbench ::selection, .gg-dock ::selection { color: var(--gg-text); background: color-mix(in srgb, var(--gg-accent) 20%, transparent); }
         .gg-workbench ::-webkit-scrollbar { width: 9px; height: 9px; }

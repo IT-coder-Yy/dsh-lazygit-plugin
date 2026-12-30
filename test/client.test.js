@@ -275,6 +275,7 @@ test('工作台、入口和原生标签使用离线悠哉字体，代码、命�
   assert.match(css, /\.gg-diff-placeholder \{[^}]*font-family: var\(--gg-font-family\);[^}]*color: var\(--gg-text-secondary\)/)
   assert.match(css, /\.gg-workbench, \.gg-dock, \.gg-workbench-action\.gg-btn, \.gg-workbench-tab-title \{[^}]*"LazyGit Yozai", var\(--dsw-font-family,[^}]*font-family: var\(--gg-font-family\)/)
   assert.match(css, /\.gg-workbench code, \.gg-workbench pre,[^{}]*\.gg-command-code, \.gg-review, \.gg-diff-code, \.gg-stepcode \{[^}]*font-family: ui-monospace/)
+  assert.match(css, /\.gg-workbench-error > code, \.gg-stash-message > code \{[^}]*display: block/, '诊断中的制表符应按等宽字体对齐')
   assert.match(css, /\.gg-conflict-code, \.gg-conflict-editor, \.gg-conflict-gutter \{[^}]*font: [^;]*monospace/)
 })
 
@@ -692,6 +693,22 @@ function stashHarness(rpc, componentName = 'GitStashesTab') {
     button: label => nodes(tree).find(node => node.args[0] === 'button' && node.args[2] === label),
     cleanup() { slots.forEach(slot => slot?.cleanup?.()) },
   }
+}
+
+for (const component of ['GitMergeTab', 'GitConflictsTab', 'GitStashesTab', 'GitCommitActions']) {
+  test(`${component} 切换语言只翻译提示，多行诊断单独用代码显示`, async () => {
+    const diagnostics = '变更\n\t  fatal: 中文.txt'
+    const ui = stashHarness(() => ({ ok: false, message: 'Git 操作失败', diagnostics }), component)
+    const previous = global.window
+    global.window = { addEventListener() {}, removeEventListener() {} }
+    ui.props.onDirty = () => {}
+    try {
+      await ui.render()
+      ui.setLanguage('en'); await ui.render()
+      assert.ok(ui.nodes().some(node => node.args[0] !== 'code' && node.args[2] === 'Git operation failed'))
+      assert.ok(ui.nodes().some(node => node.args[0] === 'code' && node.args[2] === diagnostics))
+    } finally { ui.cleanup(); if (previous === undefined) delete global.window; else global.window = previous }
+  })
 }
 
 test('界面语言持久化、订阅通知及存储不可用时的降级', () => {
@@ -1191,7 +1208,8 @@ test('提交操作刷新忽略旧响应，失败显示诊断并重置确认', as
   await ui.render()
   ui.button('确认补充最近提交').args[1].onClick(); await ui.render(); await ui.render()
   assert.equal(ui.requests.find(request => request.action === 'amend-commit').token, 'new')
-  assert.ok(ui.nodes().some(node => node.args[2] === '暂存区已变化\ndiagnostic details'))
+  assert.ok(ui.nodes().some(node => node.args[2] === '暂存区已变化'))
+  assert.ok(ui.nodes().some(node => node.args[0] === 'code' && node.args[2] === 'diagnostic details'))
   assert.equal(ui.nodes().find(node => node.args[1]?.role === 'status').args[1].className, 'gg-workbench-error')
   assert.equal(ui.button('确认补充最近提交'), undefined)
   ui.cleanup()

@@ -29,7 +29,7 @@ export function GitCommitActions(props: Props) {
   const [message, setMessage] = React.useState('')
   const [mainline, setMainline] = React.useState(0)
   const [confirmed, setConfirmed] = React.useState(false)
-  const [feedback, setFeedback] = React.useState<{ message: string; error: boolean } | null>(null)
+  const [feedback, setFeedback] = React.useState<{ message: string; diagnostics?: string; error: boolean } | null>(null)
   const [busy, setBusy] = React.useState(false)
   const running = React.useRef(false)
   const sequence = React.useRef(0)
@@ -41,7 +41,7 @@ export function GitCommitActions(props: Props) {
       const response = await props.rpc({ action: 'get-commit-edit-state', sessionId: props.sessionId })
       if (!mounted.current || id !== sequence.current) return
       if (response.ok) setState(response.data)
-      else setFeedback({ message: response.message, error: true })
+      else setFeedback({ message: response.message, diagnostics: response.diagnostics, error: true })
     } catch (error) {
       if (mounted.current && id === sequence.current) setFeedback({ message: String(error), error: true })
     }
@@ -76,7 +76,7 @@ export function GitCommitActions(props: Props) {
       if (response.ok) {
         setFeedback({ message: response.data.operation === 'revert' ? 'Revert 尚未完成，请在冲突解决页继续、中止或跳过。' : labels[action] + '已完成。', error: false })
         if (response.data.operation === 'revert') props.onConflicts()
-      } else setFeedback({ message: response.message + (response.diagnostics ? '\n' + response.diagnostics : ''), error: true })
+      } else setFeedback({ message: response.message, diagnostics: response.diagnostics, error: true })
       await load()
     } catch (error) {
       complete(false)
@@ -96,7 +96,9 @@ export function GitCommitActions(props: Props) {
   }, caption)
   return h('section', { className: 'gg-commit-form', 'aria-label': t('提交撤销与修正') },
     h('strong', null, t('提交撤销与修正')),
-    feedback ? h('pre', { className: feedback.error ? 'gg-workbench-error' : 'gg-idletext', role: 'status', style: { whiteSpace: 'pre-wrap' } }, messageText(feedback.message)) : null,
+    feedback ? h('pre', { className: feedback.error ? 'gg-workbench-error' : 'gg-idletext', role: 'status', style: { whiteSpace: 'pre-wrap' } },
+      messageText(feedback.message), feedback.diagnostics && '\n', feedback.diagnostics && h('code', null, feedback.diagnostics),
+    ) : null,
     state ? h('p', { className: 'gg-idletext' }, (state.branch || t('分离 HEAD')) + ' · HEAD ' + state.head.slice(0, 12)) : h('p', null, t('正在读取提交状态。可点击刷新重试。')),
     state?.blocked ? h('p', null, t('请先完成当前 Git 操作并解决冲突。')) : null,
     state && !state.branch ? h('p', null, t('请先切换到本地分支。')) : null,
