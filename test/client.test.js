@@ -779,6 +779,67 @@ function stashHarness(rpc, componentName = 'GitStashesTab') {
   }
 }
 
+test('同步页仅从已配置的远端选择 Fetch 目标，刷新保留有效选择', async t => {
+  let state, references
+  const fetches = []
+  t.mock.method(global, 'fetch', async (_, options) => {
+    const { action, remote } = JSON.parse(options.body)
+    if (action === 'fetch') fetches.push(remote)
+    return { json: async () => action === 'get-branches' ? references : { ok: true, data: state } }
+  })
+  const select = ui => ui.nodes().find(node => node.args[1]?.id === 'gg-sync-remote').args[1]
+  const refresh = async ui => {
+    ui.props.revision++
+    await ui.render(); await ui.render()
+  }
+  for (const [upstream, remotes, tracking, expected, upstreamRemote] of [
+    ['compat-base', ['localtest'], [], 'localtest'],
+    ['team/from-local', ['backup', 'team'], ['team/main'], 'backup'],
+    ['origin/feature/new', ['backup', 'origin'], ['origin/feature/new'], 'origin'],
+    ['remotes/origin/main', ['backup', 'origin'], ['origin/main'], 'origin'],
+    ['release/team/dev', ['backup', 'release/team'], ['release/team/dev'], 'release/team'],
+    ['zeta/team/main', ['backup', 'zeta', 'zeta/team'], ['zeta/team/main'], 'zeta/team', 'zeta/team'],
+    ['zeta/team/main', ['backup', 'zeta', 'zeta/team'], ['zeta/team/main'], 'zeta', 'zeta'],
+    ['zeta/team/main', ['backup', 'zeta'], ['zeta/team/main'], 'backup', 'zeta/team'],
+    ['team/main', ['backup', 'team'], ['team/main'], 'backup', '.'],
+    ['old/main', ['backup'], ['old/main'], 'backup'],
+    ['origin/main', ['backup', 'origin'], null, 'backup'],
+    ['', ['backup', 'origin'], [], 'backup'],
+    ['compat-base', [], [], ''],
+  ]) {
+    state = { branch: 'main', upstream, remotes, conflictCount: 0 }
+    const branches = [{ name: 'main', current: true, upstream, upstreamRemote }]
+    references = tracking
+      ? { ok: true, data: { branches, remotes: tracking.map(name => ({ name })) } }
+      : { ok: false, message: '无法读取分支' }
+    const ui = stashHarness(null, 'GitSyncTab')
+    t.after(ui.cleanup)
+    await refresh(ui)
+    assert.equal(select(ui).value, expected, upstream)
+    assert.equal(ui.button('Fetch').args[1].disabled, !expected)
+    if (!expected) continue
+    ui.button('Fetch').args[1].onClick()
+    await ui.render()
+    assert.deepEqual(fetches.splice(0), [expected])
+  }
+
+  const ui = stashHarness(null, 'GitSyncTab')
+  t.after(ui.cleanup)
+  state = { branch: 'main', upstream: 'origin/main', remotes: ['backup', 'origin'] }
+  references = { ok: true, data: { branches: [{ name: 'main', current: true, upstreamRemote: 'origin' }], remotes: [{ name: 'origin/main' }] } }
+  await refresh(ui)
+  assert.equal(select(ui).value, 'origin')
+  select(ui).onChange({ target: { value: 'backup' } })
+  await refresh(ui)
+  assert.equal(select(ui).value, 'backup')
+  ui.button('Fetch').args[1].onClick()
+  await ui.render()
+  assert.deepEqual(fetches, ['backup'])
+  state.remotes = ['origin']
+  await refresh(ui)
+  assert.equal(select(ui).value, 'origin')
+})
+
 test('界面语言持久化、订阅通知及存储不可用时的降级', () => {
   const saved = new Map()
   const browser = { localStorage: { getItem: key => saved.get(key), setItem: (key, value) => saved.set(key, value) } }

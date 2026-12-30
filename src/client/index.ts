@@ -2529,6 +2529,7 @@ interface SyncTabProps extends RepositoryTabProps {}
         GitDock,
         GitWorkbenchPanel,
         GitChangesTab,
+        GitSyncTab,
         GitCommitActions,
         GitMergeTab, GitStashesTab, GitConflictsTab, parseConflictBlocks, chooseConflictBlock, conflictLineRanges, registerWorkbench, buildFileTree, parseReviewRows, renderRawDiffSurface, renderReviewSurface, injectStyles, filterLocalBranches,
         deriveCommitGraph, repositoryName, mutationCommand, appendCommandLog,
