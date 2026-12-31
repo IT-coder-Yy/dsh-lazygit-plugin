@@ -130,6 +130,11 @@ try {
     assert.ok(child.error == null, 'side-chat 加载侧聊失败')
     return { chat, child }
   }
+  writeFileSync(join(repo, 'file.txt'), 'changed\n')
+  if (process.env.DSH_BROWSER_DIR) {
+    const { checkBrowser } = await import('./check-dsh-browser.mjs')
+    await checkBrowser({ entryUrl, sessionId, repo })
+  }
   const ptcChat = agent.ctx.get('agentPresets')?.composedPreset?.(agent.ctx) === 'ptc' ? await openChat() : undefined
   const tool = async (name, args = {}, caller = ptcChat ? ptcChat.child.agent : agent) => {
     const result = await invokeTool(name, args, caller)
@@ -156,13 +161,8 @@ try {
   const branches = (await data('get-branches'))?.branches
   assert.ok(Array.isArray(branches) && branches.every(branch => branch != null), 'get-branches 应返回分支列表')
   assert.ok(branches.find(branch => branch.current)?.name === 'main', 'get-branches 当前分支应为 main')
-  writeFileSync(join(repo, 'file.txt'), 'changed\n')
   checkDiff('get-diff', await data('get-diff', { path: 'file.txt' }))
   checkDiff('git_diff', await tool('git_diff', { path: 'file.txt' }))
-  if (process.env.DSH_BROWSER_DIR) {
-    const { checkBrowser } = await import('./check-dsh-browser.mjs')
-    await checkBrowser({ entryUrl, sessionId, repo })
-  }
   await data('create-stash', { operationId: randomUUID(), message: 'compat', paths: ['file.txt'] })
   assert.ok(readFileSync(join(repo, 'file.txt'), 'utf8') === 'initial\n', 'create-stash 应还原原始文件')
   const stashes = await data('get-stashes')
