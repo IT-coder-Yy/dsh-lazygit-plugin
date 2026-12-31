@@ -870,6 +870,39 @@ test('同步页仅从已配置的远端选择 Fetch 目标，刷新保留有效�
   }
 })
 
+for (const delayed of ['fetch', 'get-conflicts']) {
+  test('切换会话后忽略迟到的 ' + delayed + ' 回包，Fetch 保留新会话的远端', async t => {
+    const pending = Promise.withResolvers()
+    const calls = []
+    t.mock.method(global, 'fetch', async (_, { body }) => {
+      const { action, sessionId, remote } = JSON.parse(body)
+      calls.push([action, sessionId, remote])
+      if (sessionId === 'stash-ui' && action === delayed) return pending.promise
+      if (action === 'fetch' && sessionId === 'stash-ui') return Response.json({ ok: false })
+      const upstreamRemote = sessionId === 'stash-ui' ? 'origin' : 'fork'
+      return Response.json({ ok: true, data: action === 'get-branches'
+        ? { branches: [{ current: true, name: 'main', upstreamRemote }], remotes: [] }
+        : { branch: 'main', remotes: ['origin', 'fork'] } })
+    })
+    const ui = stashHarness(null, 'GitSyncTab')
+    t.after(ui.cleanup)
+    ui.props.onFailure = ui.props.onConflicts = () => calls.push('failure')
+    await ui.render(); await ui.render()
+    ui.button('Fetch').args[1].onClick(); await ui.render()
+    assert.equal(calls.at(-1)[0], delayed)
+    ui.props.sessionId = 'other'
+    await ui.render(); await ui.render()
+    const busy = ui.button('Fetch').args[1].disabled
+    const count = calls.length
+    pending.resolve(Response.json(delayed === 'fetch' ? { ok: false } : { ok: true, data: { files: ['a'] } }))
+    await ui.render(); await ui.render()
+    ui.button('Fetch').args[1].onClick()
+    assert.deepEqual(calls.slice(count), [['fetch', 'other', 'fork']])
+    assert.equal(busy, false)
+    await ui.render()
+  })
+}
+
 test('界面语言持久化、订阅通知及存储不可用时的降级', () => {
   const saved = new Map()
   const browser = { localStorage: { getItem: key => saved.get(key), setItem: (key, value) => saved.set(key, value) } }
