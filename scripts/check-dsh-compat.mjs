@@ -6,6 +6,7 @@ import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import { isDeepStrictEqual } from 'node:util'
 import { workbenchFont } from '../test/helpers.js'
 
 // Run against an independently installed release, never the user's DSH_HOME.
@@ -98,11 +99,11 @@ try {
     assert.equal((await fetch(fontUrl, { method: 'HEAD' })).status, 401)
     const font = await fetch(fontUrl, { method: 'HEAD', headers: { cookie } })
     assert.equal(font.status, 200)
-    assert.equal(font.headers.get('content-type'), 'font/ttf')
+    assert.ok(font.headers.get('content-type') === 'font/ttf', '字体响应类型应为 font/ttf')
     assert.equal((await post(fontUrl, { action: 'state', sessionId })).status, 405)
   }
   const { agent, error } = await controller.resolveAgent(sessionId)
-  assert.ifError(error)
+  assert.ok(error == null, 'resolveAgent 加载主会话失败')
   const action = async (name, extra = {}) => {
     const body = { action: name, sessionId, ...extra }
     const response = await post(base + 'lazygit', body)
@@ -115,16 +116,18 @@ try {
   const invokeTool = async (name, args, caller) => {
     const registry = caller.ctx.get('tools'), callId = randomUUID(), signal = AbortSignal.timeout(30_000)
     // Both generations of batch registries must receive exactly one call.
-    return typeof registry.executable === 'function' || typeof registry.getAll === 'function'
-      ? (await registry.execute({ agent: caller, signal, calls: [{ type: 'tool-call', id: callId, name, arguments: JSON.stringify(args) }] })).results[0].result
-      : await registry.execute({ callId, name, arguments: args, agent: caller, signal })
+    try {
+      return typeof registry.executable === 'function' || typeof registry.getAll === 'function'
+        ? (await registry.execute({ agent: caller, signal, calls: [{ type: 'tool-call', id: callId, name, arguments: JSON.stringify(args) }] })).results[0].result
+        : await registry.execute({ callId, name, arguments: args, agent: caller, signal })
+    } catch { assert.fail(`${name} 工具调用异常`) }
   }
   const openChat = async () => {
     const chat = await action('side-chat')
     assert.ok(chat?.ok === true, 'side-chat 创建侧聊失败')
-    assert.notEqual(chat.sessionId, sessionId)
+    assert.ok(typeof chat.sessionId === 'string' && chat.sessionId !== sessionId, 'side-chat 应创建独立会话')
     const child = await controller.resolveAgent(chat.sessionId)
-    assert.ifError(child.error)
+    assert.ok(child.error == null, 'side-chat 加载侧聊失败')
     return { chat, child }
   }
   const ptcChat = agent.ctx.get('agentPresets')?.composedPreset?.(agent.ctx) === 'ptc' ? await openChat() : undefined
@@ -139,33 +142,44 @@ try {
     assert.ok(result?.ok === true, `${name} 操作失败`)
     return result.data
   }
-  assert.equal(resolve((await data('get-summary')).topLevel), repo)
-  assert.equal(resolve((await tool('git_repo_state')).topLevel), repo)
-  assert.equal((await data('get-commit-edit-state')).head, git('rev-parse', 'HEAD').trim())
-  assert.deepEqual((await data('get-conflicts')).files, [])
-  assert.equal((await data('get-branches')).branches.find(branch => branch.current)?.name, 'main')
+  // Pass only booleans to assert. A custom message alone still prints actual and expected.
+  const checkRoot = (name, result, expected) => {
+    assert.ok(typeof result?.topLevel === 'string' && resolve(result.topLevel) === expected, `${name} 仓库目录不匹配`)
+  }
+  const checkDiff = (name, result) => {
+    assert.ok(typeof result?.diff === 'string' && result.diff.includes('+changed'), `${name} 缺少预期的文件改动`)
+  }
+  checkRoot('get-summary', await data('get-summary'), repo)
+  checkRoot('git_repo_state', await tool('git_repo_state'), repo)
+  assert.ok((await data('get-commit-edit-state'))?.head === git('rev-parse', 'HEAD').trim(), 'get-commit-edit-state 的 HEAD 不匹配')
+  assert.ok(isDeepStrictEqual((await data('get-conflicts'))?.files, []), 'get-conflicts 应返回空文件列表')
+  const branches = (await data('get-branches'))?.branches
+  assert.ok(Array.isArray(branches) && branches.every(branch => branch != null), 'get-branches 应返回分支列表')
+  assert.ok(branches.find(branch => branch.current)?.name === 'main', 'get-branches 当前分支应为 main')
   writeFileSync(join(repo, 'file.txt'), 'changed\n')
-  assert.match((await data('get-diff', { path: 'file.txt' })).diff, /\+changed/)
-  assert.match((await tool('git_diff', { path: 'file.txt' })).diff, /\+changed/)
+  checkDiff('get-diff', await data('get-diff', { path: 'file.txt' }))
+  checkDiff('git_diff', await tool('git_diff', { path: 'file.txt' }))
   if (process.env.DSH_BROWSER_DIR) {
     const { checkBrowser } = await import('./check-dsh-browser.mjs')
     await checkBrowser({ entryUrl, sessionId, repo })
   }
   await data('create-stash', { operationId: randomUUID(), message: 'compat', paths: ['file.txt'] })
-  assert.equal(readFileSync(join(repo, 'file.txt'), 'utf8'), 'initial\n')
-  const [stash] = await data('get-stashes')
+  assert.ok(readFileSync(join(repo, 'file.txt'), 'utf8') === 'initial\n', 'create-stash 应还原原始文件')
+  const stashes = await data('get-stashes')
+  assert.ok(Array.isArray(stashes) && stashes[0] != null, 'get-stashes 应包含刚创建的储藏')
+  const [stash] = stashes
   await data('pop-stash', { operationId: randomUUID(), selector: stash.selector, hash: stash.hash })
-  assert.equal(readFileSync(join(repo, 'file.txt'), 'utf8'), 'changed\n')
-  assert.deepEqual(await data('get-stashes'), [])
+  assert.ok(readFileSync(join(repo, 'file.txt'), 'utf8') === 'changed\n', 'pop-stash 应恢复文件改动')
+  assert.ok(isDeepStrictEqual(await data('get-stashes'), []), 'get-stashes 应返回空列表')
   const message = "test: Git's 中文 ‘兼容’ \"hello world\" $HOME"
   await data('stage-all', { operationId: randomUUID() })
   await data('commit', { operationId: randomUUID(), message })
-  assert.equal(git('log', '-1', '--format=%s').trim(), message)
-  assert.equal((await data('get-commits'))[0].subject, message)
+  assert.ok(git('log', '-1', '--format=%s').trim() === message, 'commit 提交标题不匹配')
+  assert.ok((await data('get-commits'))?.[0]?.subject === message, 'get-commits 提交标题不匹配')
   const sync = await data('get-sync-state')
-  assert.equal(sync.upstream, 'compat-base')
-  assert.equal(sync.ahead, 1)
-  assert.equal(sync.rebaseInProgress, false)
+  assert.ok(sync?.upstream === 'compat-base', 'get-sync-state 上游分支不匹配')
+  assert.ok(sync.ahead === 1, 'get-sync-state 应领先一个提交')
+  assert.ok(sync.rebaseInProgress === false, 'get-sync-state 应无进行中的变基')
   const { token } = await data('get-commit-edit-state')
   const amended = 'test: amend\n\n' + 'x'.repeat(40 * 1024)
   await data('amend-message', { operationId: randomUUID(), token, confirmRisk: true, message: amended })
@@ -175,7 +189,7 @@ try {
   await data('execute', { proposalId: ready.proposalId })
   assert.equal(git('branch', '--list', 'compat-created').trim(), 'compat-created')
   const { chat, child } = ptcChat ?? await openChat()
-  assert.equal((await action('side-chat')).sessionId, chat.sessionId)
+  assert.ok((await action('side-chat'))?.sessionId === chat.sessionId, 'side-chat 应复用原侧聊')
   const registry = child.agent.ctx.get('tools')
   const tools = (registry.getAll ? registry.getAll(child.agent) : registry.schemas(child.agent)).map(entry => entry.name)
   for (const name of ['git_propose', 'git_repo_state', 'git_diff']) assert.ok(tools.includes(name), name)
@@ -191,10 +205,10 @@ try {
   } else if (tools.includes('subagent')) {
     // Older registries expose no separate guard check. Empty arguments cannot start a task.
     const denied = await invokeTool('subagent', {}, child.agent)
-    assert.equal(denied.isError, true)
-    assert.ok(/点击执行/.test(JSON.stringify(denied)), '子智能体应要求点击执行')
+    assert.ok(denied?.isError === true, 'subagent 应被拒绝')
+    assert.ok(/点击执行/.test(JSON.stringify(denied)), 'subagent 应要求点击执行')
   }
-  assert.equal(resolve((await tool('git_repo_state', {}, child.agent)).topLevel), repo)
+  checkRoot('侧聊 git_repo_state', await tool('git_repo_state', {}, child.agent), repo)
   const entry = ctx.get('clientModules').graph().entries.find(item => item.id === 'dsh-lazygit-plugin')
   assert.ok(entry, '客户端应进入真实 DSH 模块加载图')
   const bundle = await fetch(new URL(entry.url, base), { headers: { cookie } })
@@ -207,22 +221,22 @@ try {
     const worktree = join(repo, 'worktree')
     git('worktree', 'add', '-qb', 'compat-worktree', worktree)
     await directories.set(agent, worktree)
-    assert.equal(agent.session.header.cwd, repo)
+    assert.ok(agent.session.header.cwd === repo, '切换工作目录应保留会话初始目录')
     // Older releases keep the original project as the writable root.
     const expectedRoot = /^0\.2\.[012]-/.test(version) ? repo : worktree
-    assert.equal(ctx.get('sandboxPolicy').resolve({ session: agent.session }).workspaceRoot, expectedRoot)
-    assert.equal(resolve((await data('get-summary')).topLevel), worktree)
-    assert.equal(resolve((await tool('git_repo_state')).topLevel), worktree)
-    assert.equal(resolve((await tool('git_repo_state', {}, child.agent)).topLevel), worktree)
+    assert.ok(ctx.get('sandboxPolicy').resolve({ session: agent.session }).workspaceRoot === expectedRoot, 'sandboxPolicy 工作区根目录不匹配')
+    checkRoot('get-summary', await data('get-summary'), worktree)
+    checkRoot('git_repo_state', await tool('git_repo_state'), worktree)
+    checkRoot('侧聊 git_repo_state', await tool('git_repo_state', {}, child.agent), worktree)
     assert.ok((await action('state')).proposal === null, '切换工作目录应隐藏旧建议')
     for (const name of ['mark-copied', 'verify', 'execute']) {
       const stale = await action(name, { proposalId: proposal.proposalId })
       assert.ok(stale.ok === false && /工作目录已变化/.test(stale.error), name + ' 应拒绝旧建议')
     }
     assert.equal(git('branch', '--list', 'stale-compat').trim(), '')
-    assert.equal((await action('side-chat')).sessionId, chat.sessionId)
+    assert.ok((await action('side-chat'))?.sessionId === chat.sessionId, '切换工作目录后 side-chat 应复用原侧聊')
   }
-  if (ptcChat) assert.deepEqual(agent.ctx.get('tools').getAll(agent).map(entry => entry.name), ['run_code'])
+  if (ptcChat) assert.ok(isDeepStrictEqual(agent.ctx.get('tools').getAll(agent).map(entry => entry.name), ['run_code']), 'PTC 主会话应只开放 run_code')
   console.log(`DSH ${version}：Host 加载、客户端分发、认证、Git 读写、助手会话${directories ? '、worktree 切换与旧建议拦截' : '、旧目录接口'}通过。`)
 } finally {
   console.log = log
