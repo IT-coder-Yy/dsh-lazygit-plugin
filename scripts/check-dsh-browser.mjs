@@ -26,15 +26,20 @@ export async function checkBrowser({ entryUrl, sessionId, repo }) {
     const [summary] = await Promise.all([
       page.waitForResponse(response => {
         if (new URL(response.url()).pathname !== '/lazygit' || response.request().method() !== 'POST') return false
-        const body = response.request().postDataJSON()
-        return body.action === 'get-summary' && body.sessionId === sessionId
+        let body
+        try { body = response.request().postDataJSON() }
+        catch { assert.fail('浏览器 get-summary 无法解析 JSON 请求') }
+        return body?.action === 'get-summary' && body.sessionId === sessionId
       }),
       button.click(),
     ])
-    assert.equal(summary.status(), 200)
-    const result = await summary.json()
-    assert.equal(result.ok, true, '浏览器应能读取当前会话的 Git 状态')
-    assert.equal(resolve(result.data.topLevel), repo)
+    assert.equal(summary.status(), 200, '浏览器 get-summary 请求失败')
+    let result
+    try { result = await summary.json() }
+    catch { assert.fail('浏览器 get-summary 无法解析 JSON 响应') }
+    assert.ok(result?.ok === true, '浏览器 get-summary 读取 Git 状态失败')
+    const topLevel = result.data?.topLevel
+    assert.ok(typeof topLevel === 'string' && resolve(topLevel) === repo, '浏览器 get-summary 仓库目录不匹配')
 
     const panel = page.locator('.gg-workbench')
     await panel.locator('.gg-file-path').filter({ hasText: 'file.txt' }).click()
