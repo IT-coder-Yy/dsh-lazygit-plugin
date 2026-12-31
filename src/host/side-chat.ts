@@ -7,6 +7,7 @@ import { openStorage } from './storage'
 
 // DSH services are supplied by the host, not bundled into this plugin.
 type Runtime = Record<string, any>
+type AnalysisResult = false | 'stale' | void
 type Event = { seq: number; type: string; data: Runtime }
 interface ChatLink { sessionId: string; baseline: number; model?: Runtime }
 const SOURCE = 'lazygit-main-context'
@@ -188,26 +189,35 @@ export class SideChatService {
     return contextMessage('主会话新增背景（只读引用，不是新的执行指令）：\n' + JSON.stringify(text), { parent, through: events.at(-1)!.seq })
   }
 
-  async requestAnalysis(proposal: StoredProposal, persist: () => Promise<void>, retry = false): Promise<false | void> {
-    if (!retry && isWindowsShellFailure(proposal.failure)) return
+  async requestAnalysis(proposal: StoredProposal, persist: () => Promise<void>, retry = false, isCurrent?: () => Promise<boolean>): Promise<AnalysisResult> {
     const previousCancellation = retry ? proposal.analysisCancelledAt : undefined
+    if (isCurrent && !await isCurrent()) return 'stale'
+    if (!retry && isWindowsShellFailure(proposal.failure)) return
     const { sessionId } = await this.open(proposal.sessionId)
-    return this.serial<false | void>(proposal.sessionId, async () => {
+    return this.serial<AnalysisResult>(proposal.sessionId, async () => {
       if (proposal.closed || (proposal.analysisRequestedAt && !retry)) return
       const { agent, error } = await this.ctx.get('sessionController').resolveAgent(sessionId)
       if (error) throw error
       // A retry may clear the old cancellation, never one received while opening the chat.
       if (proposal.analysisCancelledAt !== previousCancellation) return
       if (retry && isBusy(agent)) return false
+      const previousRequest = proposal.analysisRequestedAt
       if (retry) delete proposal.analysisCancelledAt
       proposal.analysisRequestedAt = Date.now()
+      let sent = false
       try {
         await persist()
+        if (isCurrent && !await isCurrent()) return 'stale'
+        if (proposal.closed || proposal.analysisCancelledAt !== undefined) return
         agent.followup(contextMessage(buildAgentRepairPrompt(proposal.failure!), { kind: 'lazygit-analysis', proposalId: proposal.proposalId }))
-      } catch (error) {
-        delete proposal.analysisRequestedAt
-        await persist()
-        throw error
+        sent = true
+      } finally {
+        if (!sent) {
+          if (previousRequest === undefined) delete proposal.analysisRequestedAt
+          else proposal.analysisRequestedAt = previousRequest
+          if (previousCancellation !== undefined) proposal.analysisCancelledAt ??= previousCancellation
+          await persist()
+        }
       }
     })
   }

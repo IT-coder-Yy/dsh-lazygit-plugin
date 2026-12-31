@@ -829,6 +829,7 @@ const plugin = {
           }
           const analysisSource = prev?.find((candidate) => !candidate.closed
             && candidate.needsAgentAnalysis === true
+            && matchesProposalWorkdir(candidate, proposalSessionWorkdir)
             && typeof candidate.analysisRequestedAt === 'number'
             && !!candidate.failure)
           proposalService.closeOpen(sessionId)
@@ -985,7 +986,7 @@ const plugin = {
       repository,
       proposalStorageReady,
       openChat: (sessionId) => chats.open(sessionId),
-      requestAnalysis: (proposal, persist, retry) => chats.requestAnalysis(proposal, persist, retry),
+      requestAnalysis: (...args) => chats.requestAnalysis(...args),
       cancelAnalysis: (sessionId) => chats.cancel(sessionId),
       chatStatus: (sessionId, since) => chats.status(sessionId, since),
       generateCommitMessage: (sessionId, context) => generateCommitMessage(ctx, repository, sessionId, context.workdir, context.policy),

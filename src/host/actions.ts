@@ -8,6 +8,7 @@ import type { LazyGitAction, ProposalView } from '../shared/contracts'
 import { deriveChecks, quoteShellArg, redactAndLimit } from './command-policy'
 import type { GitRepositoryService, ShellService } from './git-repository-service'
 import { matchesProposalWorkdir, STALE_WORKDIR_ERROR, type StoredProposal } from './proposal-service'
+import type { SideChatService } from './side-chat'
 
 type UnknownRecord = Record<string, unknown>
 
@@ -44,7 +45,7 @@ interface RepositoryContext {
 interface LazyGitActionDependencies {
   repository: GitRepositoryService
   proposalStorageReady: Promise<void>
-  requestAnalysis?(proposal: StoredProposal, persist: () => Promise<void>, retry: boolean): Promise<false | void>
+  requestAnalysis?: SideChatService['requestAnalysis']
   cancelAnalysis?(sessionId: string): Promise<void>
   chatStatus?(sessionId: string, since?: number): Promise<{ running: boolean; reply: string; error?: string }>
   openChat?(sessionId: string): Promise<unknown>
@@ -287,13 +288,23 @@ async function dispatchProposalAction(
   body: UnknownRecord,
   dependencies: LazyGitActionDependencies,
 ): Promise<{ status: number; data: unknown }> {
+  const current = (proposal: StoredProposal, status: StoredProposal['status']) => proposal.status === status && dependencies.latestPending(sessionId) === proposal
+  const currentContext = async (proposal: StoredProposal, status: StoredProposal['status'] = 'pending') => {
+    const context = await dependencies.repositoryContext(sessionId)
+    return current(proposal, status) && matchesProposalWorkdir(proposal, context?.workdir) ? context : null
+  }
+
   if (action === 'request-analysis') {
     const proposal = dependencies.findProposal(sessionId, body.proposalId)
     if (!proposal || proposal.closed || proposal.status !== 'failed' || proposal.needsAgentAnalysis !== true || !proposal.failure) {
       return { status: 200, data: { ok: false, error: '该失败记录已不再等待 Agent 分析' } }
     }
     if (!dependencies.requestAnalysis) throw new Error('侧边分析服务不可用')
-    const accepted = await dependencies.requestAnalysis(proposal, () => dependencies.flushProposal(sessionId), body.retry === true)
+    const accepted = await dependencies.requestAnalysis(
+      proposal, () => dependencies.flushProposal(sessionId), body.retry === true,
+      async () => (await currentContext(proposal, 'failed')) !== null,
+    )
+    if (accepted === 'stale') return { status: 200, data: { ok: false, error: STALE_WORKDIR_ERROR } }
     if (accepted === false) return { status: 200, data: { ok: false, error: 'Git 助手正忙，请稍后重新分析。' } }
     return { status: 200, data: { ok: true } }
   }
@@ -308,13 +319,8 @@ async function dispatchProposalAction(
     return { status: 200, data: { ok: true } }
   }
 
-  const pending = (proposal: StoredProposal) => proposal.status === 'pending' && dependencies.latestPending(sessionId) === proposal
-  const currentContext = async (proposal: StoredProposal) => {
-    const context = await dependencies.repositoryContext(sessionId)
-    return pending(proposal) && matchesProposalWorkdir(proposal, context?.workdir) ? context : null
-  }
   const stale = (proposal: StoredProposal) => ({
-    status: 200, data: { ok: false, error: pending(proposal) ? STALE_WORKDIR_ERROR : '该提议已不再等待执行' },
+    status: 200, data: { ok: false, error: current(proposal, 'pending') ? STALE_WORKDIR_ERROR : '该提议已不再等待执行' },
   })
   const verify = async (proposal: StoredProposal, context: RepositoryContext) => {
     const verification = await dependencies.verifyProposal(dependencies.shell, proposal, context.policy)
@@ -335,6 +341,7 @@ async function dispatchProposalAction(
       data: { ok: true, chat, proposal: item ? dependencies.proposalView(item) : null, changed: false, verified: false, partial: false, message: '', changedState: '', ...verification },
     })
     if (!proposal || proposal.closed) return state(null)
+    if (proposal.status === 'failed' && proposal.needsAgentAnalysis && !await currentContext(proposal, 'failed')) return state(null)
     if (proposal.status !== 'pending') return state(proposal)
     const context = await currentContext(proposal)
     if (!context) return state(null)
