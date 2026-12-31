@@ -35,7 +35,14 @@ function execGit(args, { env, input, encoding, maxBuffer, keepStatus }) {
       stdio: [stdin, out, err], windowsHide: true,
     });
     if (result.error) throw result.error;
-    const stdout = read(out), stderr = read(err);
+    // Keep the final Git status if either diagnostic stream cannot be read.
+    const output = fd => {
+      try { return read(fd); } catch (error) {
+        if (!keepStatus || result.status == null) throw error;
+        return '';
+      }
+    };
+    const stdout = output(out), stderr = output(err);
     if (overflow && !keepStatus) throw Object.assign(new Error('Git 输出超出限制'), { code: 'ENOBUFS', stdout, stderr });
     if (result.status !== 0) throw Object.assign(new Error('Git 执行失败'), { status: result.status, signal: result.signal, stdout, stderr });
     return stdout;
