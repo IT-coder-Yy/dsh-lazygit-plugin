@@ -379,6 +379,60 @@ test('侧边提议归属主会话；过期拒绝、成功与重复执行反馈�
   } finally { cleanup(dir) }
 })
 
+test('切换目录后不显示、发送或继承旧失败，切回后可重试，显式命令目录仍有效', async t => {
+  const original = createRepo(), other = createRepo(), f = fixture()
+  t.after(() => { cleanup(original); cleanup(other) })
+  let directory = original, handler, propose
+  f.parent.session.header.cwd = original
+  const services = {
+    shell: makeShell(original), workingDirectory: { get: () => directory },
+    tools: { ...f.ctx.get('tools'), register(tool) { if (tool.name === 'git_propose') propose = tool.execute } },
+    connection: { requestRejection: () => undefined }, webServer: { register(route) { handler = route.handler } },
+  }
+  require('../lib').apply({ ...f.ctx, get: key => services[key] ?? f.ctx.get(key) })
+  const post = async (action, args) => {
+    const req = require('node:stream').Readable.from([JSON.stringify({ sessionId: 'main', action, ...args })])
+    let result
+    await handler(Object.assign(req, { method: 'POST', headers: { 'content-type': 'application/json' } }),
+      { writeHead(status) { assert.equal(status, 200) }, end(text) { result = JSON.parse(text) } })
+    return result
+  }
+  const { analysis } = await post('switch-branch', { name: 'missing', operationId: 'missing-branch' })
+  const proposal = helpers.findProposal('main', analysis.proposalId)
+  assert.equal(proposal.sessionWorkdir, undefined)
+  directory = other
+  assert.equal((await post('state')).proposal, null)
+  const analyze = retry => post('request-analysis', { ...analysis, retry })
+  for (const retry of [false, true]) assert.match((await analyze(retry)).error, /工作目录已变化/)
+  assert.equal(f.saved.main, undefined)
+
+  directory = original
+  await post('cancel-analysis', analysis)
+  const cancelled = proposal.analysisCancelledAt
+  assert.ok(cancelled)
+  const flush = helpers.ProposalService.prototype.flush
+  t.mock.method(helpers.ProposalService.prototype, 'flush', async function (id) {
+    await flush.call(this, id)
+    directory = other
+  }, { times: 1 })
+  assert.match((await analyze(true)).error, /工作目录已变化/)
+  const child = f.agents.get(f.saved.main.sessionId)
+  assert.equal(child.inbox.nextTurn.length, 0)
+  assert.equal(proposal.analysisRequestedAt, undefined)
+  assert.equal(proposal.analysisCancelledAt, cancelled)
+  directory = original
+  assert.equal((await analyze(true)).ok, true)
+  assert.equal(child.inbox.nextTurn.length, 1)
+
+  directory = other
+  const next = await propose({ command: 'git switch missing', workdir: original }, { agent: f.parent })
+  assert.equal(helpers.findProposal('main', next.proposalId).failure, undefined)
+  const failed = await post('execute', { proposalId: next.proposalId })
+  assert.equal((await post('state')).proposal.proposalId, next.proposalId)
+  assert.equal((await post('request-analysis', failed.analysis)).ok, true)
+  assert.equal(child.inbox.nextTurn.length, 2)
+})
+
 test('自动分析并发去重、明确追问、取消启动竞态及失败重试', async () => {
   const f = fixture(), proposal = { sessionId: 'main', proposalId: 'failure', failure: { command: 'git switch missing', message: 'invalid reference' } }
   let saved = 0
@@ -402,6 +456,12 @@ test('自动分析并发去重、明确追问、取消启动竞态及失败重�
   const starting = f.service.requestAnalysis(cancelled, persist)
   cancelled.analysisCancelledAt = Date.now()
   await starting
+  assert.equal(child.inbox.nextTurn.length, 0)
+  const retry = { ...proposal, analysisRequestedAt: 123, analysisCancelledAt: 1 }
+  let writes = 0
+  await f.service.requestAnalysis(retry, async () => { if (++writes === 1) retry.analysisCancelledAt = 2 }, true)
+  assert.equal(retry.analysisCancelledAt, 2)
+  assert.equal(retry.analysisRequestedAt, 123)
   assert.equal(child.inbox.nextTurn.length, 0)
   const next = { ...proposal, analysisRequestedAt: undefined }
   const followup = child.followup
