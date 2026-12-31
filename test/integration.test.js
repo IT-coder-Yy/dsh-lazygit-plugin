@@ -292,6 +292,45 @@ test('AI 提交说明接口使用暂存内容、项目背景和会话模型；�
   } finally { cleanup(dir) }
 })
 
+test('变更页拒绝旧工作树的暂存和提交，包括检查暂存区时切换目录', async t => {
+  const a = createRepo(), b = createRepo()
+  t.after(() => { cleanup(a); cleanup(b) })
+  let directory = a, route
+  const shell = makeShell(a)
+  const services = {
+    shell, tools: { register() {} }, agents: { get: () => ({ session: {} }) },
+    workingDirectory: { get: () => directory }, connection: { requestRejection: () => undefined },
+    webServer: { register: definition => { route = definition } },
+  }
+  plugin.apply({ get: key => services[key] })
+  const call = async (action, extra) => (await callHttp(route.handler, { action, sessionId: 'changes', operationId: action, ...extra })).body
+  const git = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim()
+  for (const dir of [a, b]) {
+    fs.writeFileSync(path.join(dir, 'a.txt'), 'staged\n')
+    git(dir, 'add', 'a.txt')
+  }
+  const { worktreeId } = (await call('get-summary')).data
+  const target = { expectedWorktreeId: worktreeId, paths: ['a.txt'], message: 'wrong repo' }
+  directory = b
+  for (const action of ['stage-all', 'unstage-all', 'stage-paths', 'unstage-paths', 'commit']) {
+    const result = await call(action, target)
+    assert.equal(result.reason, 'WORKTREE_CHANGED')
+    assert.equal(result.analysis, undefined)
+  }
+  directory = a
+  const run = shell.run
+  t.mock.method(shell, 'run', async spec => {
+    const result = await run(spec)
+    if (spec.command === 'git diff --cached --quiet') directory = b
+    return result
+  })
+  assert.equal((await call('commit', target)).reason, 'WORKTREE_CHANGED')
+  for (const dir of [a, b]) assert.equal(git(dir, 'diff', '--cached', '--name-only'), 'a.txt')
+  const refreshed = (await call('get-summary')).data
+  assert.equal((await call('unstage-all', { expectedWorktreeId: refreshed.worktreeId })).ok, true)
+  assert.equal(git(b, 'diff', '--cached', '--name-only'), '')
+})
+
 test('普通提交保留多行说明与 Shell 特殊字符，拒绝无效说明且只提交暂存内容', async () => {
   const dir = createRepo()
   const git = (...args) => execFileSync('git', args, { cwd: dir, encoding: 'utf8' }).trimEnd()
