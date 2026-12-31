@@ -1054,7 +1054,7 @@ test('慢仓库首次读取期间不重复轮询，完成后恢复，关闭时�
   await next
 })
 
-for (const [component, delay] of [['GitWorkbenchPanel', 1200], ['GitWorkbenchAction', 1500]]) {
+for (const [component, delay] of [['GitWorkbenchPanel', 1200], ['GitWorkbenchAction', 1500], ['GitDock', 1200]]) {
   test(component + ' 慢建议请求不被轮询中断，切换会话和卸载仍会取消', async t => {
     const requests = [], opened = []
     let poll
@@ -1071,6 +1071,7 @@ for (const [component, delay] of [['GitWorkbenchPanel', 1200], ['GitWorkbenchAct
     requests[0].resolve(Response.json({ ok: true, proposal: { proposalId: 'pending', status: 'pending' } }))
     await ui.render(); await ui.render()
     if (component === 'GitWorkbenchPanel') assert.equal(ui.button('建议').args[1]['aria-selected'], true)
+    else if (component === 'GitDock') assert.ok(ui.button('直接执行'))
     else assert.deepEqual(opened, [ui.props.sessionId])
     poll()
     ui.props.sessionId = 'other'
@@ -1078,6 +1079,7 @@ for (const [component, delay] of [['GitWorkbenchPanel', 1200], ['GitWorkbenchAct
     assert.equal(requests[1].signal.aborted, true)
     requests[1].reject(new Error('旧会话错误'))
     await ui.render(); await ui.render()
+    if (component === 'GitDock') assert.ok(!ui.button('直接执行'))
     assert.ok(!ui.nodes().some(node => node.args[1]?.role === 'alert'))
     poll()
     assert.equal(requests.length, 3)
@@ -1200,6 +1202,35 @@ test('建议状态保留风险确认，成功反馈显示后不能在轮询前�
     ui.button('已执行').args[1].onClick(); await ui.render()
     assert.equal(executions, 1)
   } finally { ui.cleanup() }
+})
+
+test('放弃建议后立即刷新，旧轮询和验证回包不能覆盖新建议', async t => {
+  const old = Promise.withResolvers(), verify = Promise.withResolvers()
+  const proposal = { proposalId: 'old', copied: true, command: 'git status' }
+  let poll, reads = 0, signal
+  t.mock.method(global, 'fetch', async (_, options) => {
+    const { action } = JSON.parse(options.body)
+    if (action === 'verify') return verify.promise
+    if (action === 'dismiss') return Response.json({ ok: true })
+    if (++reads === 2) { signal = options.signal; return old.promise }
+    return Response.json({ ok: true, proposal: reads === 1 ? proposal : { proposalId: 'new', command: 'git diff' } })
+  })
+  const ui = stashHarness(null, 'GitDock')
+  t.after(ui.cleanup)
+  ui.props.intervalFn = fn => { poll = fn }
+  ui.props.timeoutFn = () => () => {}
+  await ui.render(); await ui.render()
+  ui.button('重新检测').args[1].onClick()
+  poll()
+  ui.button('放弃建议').args[1].onClick()
+  await ui.render(); await ui.render()
+  assert.equal(reads, 3)
+  old.resolve(Response.json({ ok: true, proposal }))
+  verify.resolve(Response.json({ ok: true, verified: true }))
+  await ui.render(); await ui.render()
+  assert.ok(ui.button('直接执行'))
+  assert.ok(ui.nodes().some(node => node.args[2] === 'git diff'))
+  assert.equal(signal?.aborted, true)
 })
 
 test('复制前确认建议仍属于当前工作目录，剪贴板拒绝时不标记已复制', async t => {
