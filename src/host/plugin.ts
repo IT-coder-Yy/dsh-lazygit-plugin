@@ -16,8 +16,10 @@ import { generateCommitMessage } from './commit-message'
 import { isWindowsShellFailure } from '../shared/analysis'
 import type { GitFailureContext } from '../shared/contracts'
 import {
+  matchesProposalWorkdir,
   ProposalService,
   proposalService,
+  STALE_WORKDIR_ERROR,
   type ProposalStorageUnit,
   type ProposalView,
   type StoredProposal,
@@ -990,13 +992,13 @@ const plugin = {
           if (proposal.closed || proposal.status !== 'pending') return executeRegisteredProposal(activeShell, proposal, undefined, policy, persist)
           sendFeedback = true
           const context = await repositoryContextForSession(ctx, sandboxPolicy, proposal.sessionId)
-          const directoryChanged = !context || context.workdir !== (proposal.sessionWorkdir ?? proposal.workdir)
+          const directoryChanged = !matchesProposalWorkdir(proposal, context?.workdir)
           if (directoryChanged || (typeof proposal.repositorySnapshot === 'string' && proposal.repositorySnapshot !== await repository.proposalSnapshot(proposal.workdir, policy))) {
             proposal.status = 'dismissed'
             proposal.closed = true
             await persist()
             return executionError(proposal, directoryChanged
-              ? '会话工作目录已变化，此建议已失效；请重新生成建议'
+              ? STALE_WORKDIR_ERROR
               : '仓库已变化，此建议已失效；请让 Git 助手重新分析并生成建议')
           }
           const execution = await executeRegisteredProposal(activeShell, proposal, undefined, policy, persist)

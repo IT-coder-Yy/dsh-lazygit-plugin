@@ -31,6 +31,13 @@ export interface StoredProposal {
   [key: string]: unknown
 }
 
+export const STALE_WORKDIR_ERROR = '会话工作目录已变化，此建议已失效；请重新生成建议'
+
+// Explicit commands can target a different directory. Older proposals only stored workdir.
+export function matchesProposalWorkdir(proposal: StoredProposal, workdir: string | undefined): boolean {
+  return workdir === (proposal.sessionWorkdir ?? proposal.workdir)
+}
+
 export interface ProposalStorageUnit {
   loadAll(): Promise<{
     tables: Record<string, Record<string, unknown>>
