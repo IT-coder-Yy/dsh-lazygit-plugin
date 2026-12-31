@@ -67,13 +67,30 @@ test('Windows 本地 Fetch、快进 Pull 和 Push 各连接一次，保留传输
   fs.writeFileSync(path.join(cwd, '.git/hooks/pre-push'), "#!/usr/bin/node\nrequire('node:fs').writeSync(2, Buffer.alloc(1100000, 65))\n", { mode: 0o755 })
   git('commit', '--allow-empty', '-qm', 'verbose')
   assert.equal((await sync('git push', 1)).exitCode, 0)
+
+  // Fail only the stdout read after the real push. Stderr must remain available.
+  setup = `{
+    const cp = require('node:child_process'), spawn = cp.spawnSync
+    const fs = require('node:fs'), stat = fs.fstatSync
+    cp.spawnSync = (cmd, args, options) => {
+      const result = spawn(cmd, args, options)
+      if (args.includes('push')) fs.fstatSync = fd => {
+        if (fd === options.stdio[1]) throw Error('EIO')
+        return stat(fd)
+      }
+      return result
+    }
+  }\n`
+  git('commit', '--allow-empty', '-qm', 'unreadable stdout')
+  assert.equal((await sync('git push', 1)).exitCode, 0)
   const accepted = head()
   assert.equal(accepted, git('rev-parse', 'HEAD'))
   git('commit', '--allow-empty', '-qm', 'new')
   git('-C', remote, 'config', 'receive.hideRefs', 'refs/heads/main')
   const denied = await sync('git push', 1)
-  assert.notEqual(denied.exitCode, 0)
-  assert.notEqual(denied, blocked)
+  assert.equal(denied.exitCode, 1)
+  assert.ok(denied.stderr.text)
+  setup = ''
   git('remote', 'set-url', '--add', '--push', 'zeta/team', remote)
   git('remote', 'set-url', '--add', '--push', 'zeta/team', remote)
   assert.equal(await sync('git push', 0), blocked)
