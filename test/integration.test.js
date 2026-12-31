@@ -45,7 +45,7 @@ function callHttp(handler, body) {
   })
 }
 
-test('新版目录切换使旧建议失效，同时保留显式 workdir 和新建议执行能力', async () => {
+test('新版目录切换使旧建议失效，同时保留显式 workdir 和新建议执行能力', async t => {
   const original = createRepo(), current = createRepo(), registered = new Map()
   let directory = original, route
   const sessionId = 'directory-switch', session = { header: { cwd: original } }
@@ -64,13 +64,39 @@ test('新版目录切换使旧建议失效，同时保留显式 workdir 和新�
     const execute = proposal => callHttp(route.handler, { action: 'execute', sessionId, proposalId: proposal.proposalId })
     const manual = async (action, proposal) => (await callHttp(route.handler, { action, sessionId, proposalId: proposal.proposalId })).body
     const copied = await propose({ command: 'git add -- a.txt' })
+    assert.equal(copied.ok, true, copied.error)
+    const pending = findProposal(sessionId, copied.proposalId)
+    t.mock.method(helpers.SideChatService.prototype, 'status', async () => {
+      directory = current
+      return { running: false, reply: '' }
+    }, { times: 1 })
+    assert.equal((await manual('state', copied)).proposal, null)
+
+    const duringCheck = async (action, change = () => { directory = current }) => {
+      directory = original
+      const run = services.shell.run
+      services.shell.run = async spec => {
+        const result = await run(spec)
+        if (spec.command.startsWith('git diff --cached --quiet')) await change()
+        return result
+      }
+      try { return await manual(action, copied) } finally { services.shell.run = run }
+    }
+    assert.equal((await duringCheck('mark-copied')).ok, false)
+    assert.deepStrictEqual([pending.copied, pending.fingerprint, pending.baselineFailed], [false, null, undefined])
+    directory = original
     assert.equal((await manual('mark-copied', copied)).ok, true)
     directory = current
     fs.writeFileSync(path.join(original, 'a.txt'), 'manual change\n')
     execFileSync('git', ['add', 'a.txt'], { cwd: original })
     assert.equal((await manual('state', copied)).proposal, null)
     assert.equal((await manual('verify', copied)).ok, false)
-    assert.notEqual(helpers.findProposal(sessionId, copied.proposalId).status, 'verified')
+    assert.equal((await duringCheck('verify')).ok, false)
+    const auto = await duringCheck('state')
+    assert.deepStrictEqual([auto.proposal, auto.verified, auto.changedState], [null, false, ''])
+    assert.equal(pending.status, 'pending')
+    assert.equal((await duringCheck('verify', () => manual('dismiss', copied))).ok, false)
+    assert.equal(pending.status, 'dismissed')
     directory = original
     const old = await propose({})
     assert.equal(old.ok, true)
