@@ -355,8 +355,9 @@ async function verifyProposal(shell: ShellService | null | undefined, proposal: 
   }
 }
 
-async function executeProposalSteps(shell: ShellService, proposal: StoredProposal, signal?: AbortSignal, policy?: unknown): Promise<{
+async function executeProposalSteps(shell: ShellService, proposal: StoredProposal, signal?: AbortSignal, policy?: unknown, workdirCurrent?: () => Promise<boolean>): Promise<{
   ok: boolean
+  staleWorkdir?: boolean
   stepsResult: Array<{ command: string; ok: boolean; exitCode: number }>
 }> {
   let ok = true
@@ -373,6 +374,8 @@ async function executeProposalSteps(shell: ShellService, proposal: StoredProposa
     const command = isPowerShell(shell)
       ? 'git ' + validated.args.slice(1).map(quotePowerShellArg).join(' ')
       : validated.normalized
+    // Snapshot checks, persisting 'running' and preceding steps can all yield to a directory switch.
+    if (workdirCurrent && !await workdirCurrent()) return { ok: false, staleWorkdir: true, stepsResult }
     const r = await repository.run(proposal.workdir, command, 120000, 100000, signal, policy)
     const sok = r.exitCode === 0
     const result: StepExecutionResult = {
@@ -407,6 +410,13 @@ function executionError(proposal: StoredProposal | null, error: string): Proposa
   }
 }
 
+async function dismissStaleProposal(proposal: StoredProposal, error: string, persist?: () => Promise<void>, steps: ProposalExecutionResult['steps'] = []): Promise<ProposalExecutionResult> {
+  proposal.status = 'dismissed'
+  proposal.closed = true
+  await persist?.()
+  return { ...executionError(proposal, error), steps }
+}
+
 // Match the failed Git process only. Repository diagnostics can contain arbitrary commit messages.
 function failureCode(code: string, command: string, output: string, policy: unknown): string {
   if (code !== 'GIT_FAILED' || process.platform !== 'win32'
@@ -422,6 +432,7 @@ async function executeRegisteredProposal(
   signal?: AbortSignal,
   policy?: unknown,
   persistStatus?: () => Promise<void>,
+  workdirCurrent?: () => Promise<boolean>,
 ): Promise<ProposalExecutionResult> {
   if (!proposal) return executionError(null, '找不到该提议（proposalId 无效或已过期）')
   if (proposal.closed === true || proposal.status === 'succeeded' || proposal.status === 'failed' || proposal.status === 'verified' || proposal.status === 'dismissed') {
@@ -433,7 +444,8 @@ async function executeRegisteredProposal(
   proposal.status = 'running'
   proposal.startedAt = Date.now()
   if (typeof persistStatus === 'function') await persistStatus()
-  const { ok, stepsResult } = await executeProposalSteps(shell, proposal, signal, policy)
+  const { ok, stepsResult, staleWorkdir } = await executeProposalSteps(shell, proposal, signal, policy, workdirCurrent)
+  if (staleWorkdir) return dismissStaleProposal(proposal, STALE_WORKDIR_ERROR, persistStatus, stepsResult)
   proposal.status = ok ? 'succeeded' : 'failed'
   proposal.finishedAt = Date.now()
   const last = proposal.steps[proposal.steps.length - 1]
@@ -987,21 +999,19 @@ const plugin = {
       runChecks,
       verifyProposal,
       executeProposal: async (activeShell, proposal, policy, persist) => {
-        let sendFeedback = false
+        let workdirMatches = false
+        const checkWorkdir = async () => {
+          const context = await repositoryContextForSession(ctx, sandboxPolicy, proposal.sessionId)
+          workdirMatches = matchesProposalWorkdir(proposal, context?.workdir)
+          return workdirMatches
+        }
         const result = await repository.serializeProposal(proposal.workdir, async () => {
           if (proposal.closed || proposal.status !== 'pending') return executeRegisteredProposal(activeShell, proposal, undefined, policy, persist)
-          sendFeedback = true
-          const context = await repositoryContextForSession(ctx, sandboxPolicy, proposal.sessionId)
-          const directoryChanged = !matchesProposalWorkdir(proposal, context?.workdir)
-          if (directoryChanged || (typeof proposal.repositorySnapshot === 'string' && proposal.repositorySnapshot !== await repository.proposalSnapshot(proposal.workdir, policy))) {
-            proposal.status = 'dismissed'
-            proposal.closed = true
-            await persist()
-            return executionError(proposal, directoryChanged
-              ? STALE_WORKDIR_ERROR
-              : '仓库已变化，此建议已失效；请让 Git 助手重新分析并生成建议')
+          if (!await checkWorkdir()) return dismissStaleProposal(proposal, STALE_WORKDIR_ERROR, persist)
+          if (typeof proposal.repositorySnapshot === 'string' && proposal.repositorySnapshot !== await repository.proposalSnapshot(proposal.workdir, policy)) {
+            return dismissStaleProposal(proposal, '仓库已变化，此建议已失效；请让 Git 助手重新分析并生成建议', persist)
           }
-          const execution = await executeRegisteredProposal(activeShell, proposal, undefined, policy, persist)
+          const execution = await executeRegisteredProposal(activeShell, proposal, undefined, policy, persist, checkWorkdir)
           const recovery = execution.recovery?.proposalId && findProposal(proposal.sessionId, execution.recovery.proposalId)
           if (proposal.chatSessionId && recovery) {
             recovery.chatSessionId = proposal.chatSessionId
@@ -1010,8 +1020,8 @@ const plugin = {
           }
           return execution
         }, policy)
-        if (sendFeedback && proposal.chatSessionId) {
-          try { await chats.feedback(proposal.sessionId, proposal.proposalId, result) }
+        if (workdirMatches && proposal.chatSessionId) {
+          try { await chats.feedback(proposal.sessionId, proposal.proposalId, result, checkWorkdir) }
           catch (error) { result.feedbackError = '执行结果未送达 Git 助手：' + errorMessage(error) }
         }
         return result

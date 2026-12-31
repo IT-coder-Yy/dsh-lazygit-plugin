@@ -236,12 +236,13 @@ export class SideChatService {
     return { running, reply: running ? '' : redactAndLimit(reply, 2000), error }
   }
 
-  async feedback(parent: string, proposalId: string, result: unknown): Promise<void> {
+  async feedback(parent: string, proposalId: string, result: unknown, workdirCurrent?: () => Promise<boolean>): Promise<void> {
     await this.ready
     const link = this.links.get(parent)
     if (!link) return
     const resolved = await this.ctx.get('sessionController').resolveAgent(link.sessionId)
     if (resolved.error) throw resolved.error
+    if (workdirCurrent && !await workdirCurrent()) return
     this.configure(resolved.agent)
     const message = contextMessage('Git 工作台执行结果（用户已点击执行）：\n' + redactAndLimit(JSON.stringify(result), 24000), { proposalId })
     // User-confirmed execution may continue the diagnosis; context synchronization alone never wakes it.
