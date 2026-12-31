@@ -48,6 +48,8 @@
     "url": "https://github.com/IT-coder-Yy/dsh-lazygit-plugin/issues"
   },
   "files": [
+    "assets/fonts/Yozai-Regular.ttf",
+    "assets/fonts/OFL.txt",
     "assets/preview.jpg",
     "lib/*.js",
     "lib/types/**/*.d.ts",

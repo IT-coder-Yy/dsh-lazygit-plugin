@@ -6,6 +6,7 @@ import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import { workbenchFont } from '../test/helpers.js'
 
 // Run against an independently installed release, never the user's DSH_HOME.
 assert.ok(process.env.DSH_INSTALL_DIR, '请设置 DSH_INSTALL_DIR，指向单独安装 @deepseek-ai/dsh 的 npm prefix')
@@ -54,7 +55,7 @@ try {
   // Exercise the shipped entry points without requiring Windows symlink privileges.
   const plugin = join(process.env.DSH_HOME, 'profiles/web/node_modules/dsh-lazygit-plugin')
   mkdirSync(plugin, { recursive: true })
-  for (const file of ['package.json', 'lib', 'lazygit.cordis.yml']) {
+  for (const file of ['package.json', 'lib', 'lazygit.cordis.yml', 'assets/fonts']) {
     cpSync(join(project, file), join(plugin, file), { recursive: true })
   }
   runtime = await runProfile({
@@ -81,26 +82,36 @@ try {
   assert.equal((await fetch(base + 'lazygit', {
     method: 'POST', headers: { cookie, 'Sec-Fetch-Site': 'cross-site' },
   })).status, 403)
-  const post = async body => {
-    const response = await fetch(base + 'lazygit', {
-      method: 'POST', headers: { 'Content-Type': 'application/json', cookie },
-      body: JSON.stringify(body), signal: AbortSignal.timeout(90_000),
-    })
-    // Response bodies and JSON parser errors can contain credentials.
-    const context = `${body.action} HTTP ${response.status}`
-    if (response.status !== 200) assert.fail(`${context} 请求失败`)
-    try { return await response.json() }
-    catch { assert.fail(`${context} 无法解析 JSON 响应`) }
-  }
+  const post = (url, body) => fetch(url, {
+    method: 'POST', headers: { 'Content-Type': 'application/json', cookie },
+    body: JSON.stringify(body), signal: AbortSignal.timeout(90_000),
+  })
   const controller = ctx.get('sessionController')
   const workspace = process.env.DSH_BROWSER_DIR && ctx.get('workspaceController')
     ? (await ctx.get('workspaceController').create({ path: repo })).workspace
     : undefined
   const { sessionId } = await controller.create(workspace ? { workspaceId: workspace.workspaceId } : { cwd: repo })
   if (process.env.DSH_BROWSER_DIR) await controller.rename({ sessionId, title: 'Git Compatibility Test' })
+  const fontPath = workbenchFont().url
+  for (const query of ['', '?v=compat']) {
+    const fontUrl = base + fontPath + query
+    assert.equal((await fetch(fontUrl, { method: 'HEAD' })).status, 401)
+    const font = await fetch(fontUrl, { method: 'HEAD', headers: { cookie } })
+    assert.equal(font.status, 200)
+    assert.equal(font.headers.get('content-type'), 'font/ttf')
+    assert.equal((await post(fontUrl, { action: 'state', sessionId })).status, 405)
+  }
   const { agent, error } = await controller.resolveAgent(sessionId)
   assert.ifError(error)
-  const action = (name, extra = {}) => post({ action: name, sessionId, ...extra })
+  const action = async (name, extra = {}) => {
+    const body = { action: name, sessionId, ...extra }
+    const response = await post(base + 'lazygit', body)
+    // Response bodies and JSON parser errors can contain credentials.
+    const context = `${body.action} HTTP ${response.status}`
+    if (response.status !== 200) assert.fail(`${context} 请求失败`)
+    try { return await response.json() }
+    catch { assert.fail(`${context} 无法解析 JSON 响应`) }
+  }
   const invokeTool = async (name, args, caller) => {
     const registry = caller.ctx.get('tools'), callId = randomUUID(), signal = AbortSignal.timeout(30_000)
     // Both generations of batch registries must receive exactly one call.

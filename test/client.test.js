@@ -2,6 +2,7 @@
 
 const { test } = require('node:test')
 const assert = require('node:assert')
+const { workbenchFont } = require('./helpers')
 
 function loadClientPlugin(reactOverrides = {}, browser = {}) {
   let clientPlugin
@@ -125,6 +126,9 @@ test('Client 注册原生右栏标签、工具栏入口并将分析隔离到侧�
   assert.strictEqual(types[0].id, 'dsh-lazygit-plugin')
   assert.strictEqual(types[0].kind, 'lazygit')
   assert.strictEqual(types[0].title(), 'Git 工作台')
+  const title = registrations.find(({ definition }) => definition.name === 'sidebar.right.pane.tab.title').renderer()
+  assert.strictEqual(title.args[1].className, 'gg-workbench-tab-title')
+  assert.strictEqual(title.args[2], types[0].title())
   assert.strictEqual(body.definition.key, types[0].id)
   assert.ok(!registrations.some(({ definition }) => definition.name === 'details'))
   const action = toolbar.renderer({ sessionId: 'session-a' })
@@ -314,17 +318,7 @@ test('Diff 的每个审阅块与原始视图保留完整内容宽度', () => {
   assert.strictEqual(hunk.args[1].className, 'gg-review-hunk')
   assert.strictEqual(hunk.args[2].args[1].className, 'gg-review-content')
 
-  let styleTag
-  global.document = {
-    getElementById: () => null,
-    createElement: () => { styleTag = { textContent: '', remove() {} }; return styleTag },
-    head: { appendChild() {} },
-  }
-  try {
-    clientPlugin.__testing.injectStyles()
-  } finally {
-    delete global.document
-  }
+  const styleTag = workbenchStyles(clientPlugin)
   assert.match(styleTag.textContent, /\.gg-review-content, \.gg-diff-content \{[^}]*width: max-content;[^}]*min-width: 100%; \}/)
   assert.match(styleTag.textContent, /\.gg-review-hunk \{[^}]*max-width: 100%;[^}]*overflow-x: auto;/)
   assert.match(styleTag.textContent, /\.gg-review-line \{[^}]*width: 100%;/)
@@ -358,12 +352,11 @@ test('审阅按真实差异块独立滚动，块间提示与文件名不进入�
   assert.equal(blocks[3].args[2], '⌄ 7 行未修改内容（由 Git 省略）')
 })
 
-test('Git 工作台保留官方黑白背景和按钮，内容状态保留语义色，按压不移动文字', () => {
-  const clientPlugin = loadClientPlugin()
-  let styleTag
+function workbenchStyles(clientPlugin = loadClientPlugin()) {
+  const styleTag = { textContent: '', remove() {} }
   global.document = {
     getElementById: () => null,
-    createElement: () => { styleTag = { textContent: '', remove() {} }; return styleTag },
+    createElement: () => styleTag,
     head: { appendChild() {} },
   }
   try {
@@ -371,7 +364,24 @@ test('Git 工作台保留官方黑白背景和按钮，内容状态保留语义�
   } finally {
     delete global.document
   }
+  return styleTag
+}
 
+test('工作台、入口和原生标签使用离线悠哉字体，代码、命令和冲突编辑器保留等宽字体', () => {
+  const css = workbenchStyles().textContent
+  const face = css.match(/@font-face\s*\{[^}]+\}/)?.[0]
+  assert.ok(face?.includes(`url("${workbenchFont().url}") format("truetype")`))
+  assert.match(face, /font-display: swap/)
+  assert.doesNotMatch(face, /https?:|data:/)
+  assert.match(css, /\.gg-diff-placeholder \{[^}]*font-family: var\(--gg-font-family\);[^}]*color: var\(--gg-text-secondary\)/)
+  assert.match(css, /\.gg-workbench, \.gg-dock, \.gg-workbench-action\.gg-btn, \.gg-workbench-tab-title \{[^}]*"LazyGit Yozai", var\(--dsw-font-family,[^}]*font-family: var\(--gg-font-family\)/)
+  assert.match(css, /\.gg-workbench code, \.gg-workbench pre,[^{}]*\.gg-command-code, \.gg-review, \.gg-diff-code, \.gg-stepcode \{[^}]*font-family: ui-monospace/)
+  assert.match(css, /\.gg-workbench-error > code, \.gg-stash-message > code \{[^}]*display: block/, '诊断中的制表符应按等宽字体对齐')
+  assert.match(css, /\.gg-conflict-code, \.gg-conflict-editor, \.gg-conflict-gutter \{[^}]*font: [^;]*monospace/)
+})
+
+test('Git 工作台保留官方黑白背景和按钮，内容状态保留语义色，按压不移动文字', () => {
+  const styleTag = workbenchStyles()
   assert.match(styleTag.textContent, /\.gg-workbench, \.gg-dock, \.gg-workbench-action \{[^}]*--gg-accent: var\(--dsw-alias-brand-primary/)
   assert.match(styleTag.textContent, /--gg-bg: var\(--dsw-alias-bg-base/)
   assert.match(styleTag.textContent, /--gg-primary: var\(--dsw-alias-button-primary-fill/)
@@ -383,18 +393,7 @@ test('Git 工作台保留官方黑白背景和按钮，内容状态保留语义�
 })
 
 test('工作台标题线、命令日志高度和变更页双栏边界使用修正后的布局', () => {
-  const clientPlugin = loadClientPlugin()
-  let styleTag
-  global.document = {
-    getElementById: () => null,
-    createElement: () => { styleTag = { textContent: '', remove() {} }; return styleTag },
-    head: { appendChild() {} },
-  }
-  try {
-    clientPlugin.__testing.injectStyles()
-  } finally {
-    delete global.document
-  }
+  const styleTag = workbenchStyles()
 
   assert.match(styleTag.textContent, /\.gg-workbench-head \{[^}]*min-height: 75px;/)
   assert.match(styleTag.textContent, /\.gg-command-log \{[^}]*min-height: 110px;[^}]*max-height: 210px;/)
@@ -403,14 +402,7 @@ test('工作台标题线、命令日志高度和变更页双栏边界使用修�
 })
 
 test('工作台使用原生容器宽高，不修改宿主列布局或隐藏其他面板', () => {
-  const clientPlugin = loadClientPlugin()
-  let styleTag
-  global.document = {
-    getElementById: () => null,
-    createElement: () => { styleTag = { textContent: '', remove() {} }; return styleTag },
-    head: { appendChild() {} },
-  }
-  try { clientPlugin.__testing.injectStyles() } finally { delete global.document }
+  const styleTag = workbenchStyles()
   assert.match(styleTag.textContent, /\.gg-workbench \{[^}]*position: relative;[^}]*width: 100%; height: 100%;/)
   assert.doesNotMatch(styleTag.textContent, /data-lazygit-workbench|data-side=|gg-workbench-resize/)
 })
@@ -793,8 +785,9 @@ function stashHarness(rpc, componentName = 'GitStashesTab') {
   return {
     setLanguage: testing.setLanguage,
     requests, props,
-    async render() {
+    async render(child) {
       cursor = 0; tree = component(props)
+      if (child) tree = child.args[0](child.args[1])
       while (pending.length) pending.shift()()
       await new Promise(resolve => setImmediate(resolve))
     },
@@ -921,6 +914,24 @@ for (const delayed of ['fetch', 'get-conflicts']) {
   })
 }
 
+for (const component of ['GitMergeTab', 'GitConflictsTab', 'GitStashesTab', 'GitCommitActions']) {
+  test(`${component} 切换语言只翻译提示，多行诊断单独用代码显示`, async () => {
+    const diagnostics = '  变更\n\t  fatal: 中文.txt  \n'
+    const ui = stashHarness(() => ({ ok: false, message: 'Git 操作失败', diagnostics }), component)
+    const previous = global.window
+    global.window = { addEventListener() {}, removeEventListener() {} }
+    ui.props.onDirty = () => {}
+    try {
+      await ui.render()
+      for (const [language, message] of [['zh-CN', 'Git 操作失败'], ['en', 'Git operation failed']]) {
+        ui.setLanguage(language); await ui.render()
+        assert.ok(ui.nodes().some(node => node.args[0] !== 'code' && node.args[2] === message))
+        assert.ok(ui.nodes().some(node => node.args[0] === 'code' && node.args[2] === diagnostics))
+      }
+    } finally { ui.cleanup(); if (previous === undefined) delete global.window; else global.window = previous }
+  })
+}
+
 test('界面语言持久化、订阅通知及存储不可用时的降级', () => {
   const saved = new Map()
   const browser = { localStorage: { getItem: key => saved.get(key), setItem: (key, value) => saved.set(key, value) } }
@@ -998,6 +1009,28 @@ test('24px 语言控件位于标题栏关闭按钮左侧，切换保留当前页
     assert.ok(ui.nodes().some(node => node.args[2] === '暂存文件'))
     const source = require('node:fs').readFileSync(require('node:path').join(__dirname, '../src/client/index.ts'), 'utf8')
     assert.match(source, /\.gg-language \{[^}]*height: 24px/)
+  } finally { ui.cleanup() }
+})
+
+for (const upstream of ['', 'origin/main']) test(`同步页上游分支区分占位提示和真实分支（${upstream || '未设置'}）`, async t => {
+  const responses = {
+    state: { proposal: null },
+    'get-sync-state': { data: { branch: 'main', upstream, remotes: ['origin'], ahead: 0, behind: 0, conflictCount: 0 } },
+    'get-branches': { data: { branches: [], remotes: [] } },
+  }
+  t.mock.method(global, 'fetch', async (_url, { body }) => ({ json: async () => ({ ok: true, ...responses[JSON.parse(body).action] }) }))
+  const ui = stashHarness(() => {}, 'GitWorkbenchPanel')
+  ui.props.intervalFn = () => () => {}
+  try {
+    await ui.render()
+    ui.button('同步').args[1].onClick(); await ui.render()
+    const tab = ui.nodes().find(node => typeof node.args[0] === 'function' && node.args[1]?.onCommand)
+    await ui.render(tab)
+    for (const [language, placeholder] of [['zh-CN', '未设置'], ['en', 'Not set']]) {
+      ui.setLanguage(language); await ui.render(tab)
+      const value = ui.nodes().find(node => node.args[1]?.className === 'gg-sync-value' && node.args[2] === (upstream || placeholder))
+      assert.equal(value?.args[0], upstream ? 'code' : 'span')
+    }
   } finally { ui.cleanup() }
 })
 
@@ -1191,6 +1224,48 @@ test('提交反馈跟随真实结果，失败保留多行说明，成功后才�
   } finally { ui.cleanup() }
 })
 
+for (const [status, result, tag, text] of [
+  ['succeeded', {}, 'div', '命令已执行成功'],
+  ['verified', {}, 'div', '手动执行的预期结果已验证'],
+  ['verified', { verified: true, changedState: '' }, 'div', '检测到预期结果已达成'],
+  ['verified', { verified: true, changedState: '## main' }, 'pre', '## main'],
+]) test(`建议完成后区分界面提示和 Git 原文（${text}）`, async t => {
+  const proposal = { proposalId: 'feedback', status, command: 'git status' }
+  t.mock.method(global, 'fetch', async () => ({ json: async () => ({ ok: true, proposal, ...result }) }))
+  const ui = stashHarness(() => {}, 'GitDock')
+  ui.props.timeoutFn = () => () => {}
+  try {
+    await ui.render(); await ui.render()
+    assert.equal(ui.nodes().find(node => node.args[2] === text)?.args[0], tag)
+  } finally { ui.cleanup() }
+})
+
+const retryMessage = '该提议执行失败；如需重试，请创建新的提议'
+for (const [scenario, status, output, showHint] of [
+  ['重新打开', 'failed', {}, true],
+  ['仅有重试提示', 'pending', {}, true],
+  ['提示与 Git 输出并存', 'pending', { stdout: ' M src/app.ts\n' }, true],
+  ['错误与 Git 原文相同', 'pending', { stderr: retryMessage }, false],
+]) test(`建议失败后区分重试提示和 Git 原文（${scenario}）`, async t => {
+  const proposal = { proposalId: 'failed-feedback', status, command: 'git status' }
+  t.mock.method(global, 'fetch', async (_url, { body }) => ({
+    json: async () => JSON.parse(body).action === 'execute' ? { ok: false, error: retryMessage, ...output } : { ok: true, proposal },
+  }))
+  const ui = stashHarness(() => {}, 'GitDock')
+  ui.props.onFailure = () => {}
+  try {
+    await ui.render(); await ui.render()
+    if (status === 'pending') { ui.button('直接执行').args[1].onClick(); await ui.render() }
+    for (const [language, hint] of [['zh-CN', retryMessage], ['en', 'This proposal failed. Create a new proposal to retry.']]) {
+      ui.setLanguage(language); await ui.render()
+      const nodes = ui.nodes()
+      assert.ok(nodes.some(node => node.args[0] === 'code' && node.args[2] === proposal.command))
+      assert.equal(nodes.some(node => ['div', 'span'].includes(node.args[0]) && node.args[2] === hint), showHint)
+      assert.deepEqual(nodes.filter(node => node.args[0] === 'pre').map(node => node.args[2]), Object.values(output))
+    }
+  } finally { ui.cleanup() }
+})
+
 test('建议状态保留风险确认，成功反馈显示后不能在轮询前重复执行', async t => {
   let resolveExecution, executions = 0
   const proposal = { proposalId: 'ui-feedback', status: 'pending', risk: 'hard', command: 'git reset --hard HEAD', steps: [], copied: false }
@@ -1214,7 +1289,8 @@ test('建议状态保留风险确认，成功反馈显示后不能在轮询前�
     ui.button('确认并直接执行').args[1].onClick(); await ui.render()
     assert.equal(ui.button('执行中…').args[1]['aria-busy'], true)
     assert.equal(ui.button('复制命令（手动执行）').args[1].disabled, true)
-    resolveExecution({ ok: true, stdout: 'done' }); await ui.render(); await ui.render()
+    resolveExecution({ ok: true, stdout: '' }); await ui.render(); await ui.render()
+    assert.ok(ui.nodes().some(node => node.args[0] === 'div' && node.args[2] === '（无输出）'))
     assert.equal(ui.button('已执行').args[1].disabled, true)
     assert.ok(ui.nodes().some(node => node.args[1]?.className === 'gg-proposal-status' && node.args[2] === '已完成'))
     ui.button('已执行').args[1].onClick(); await ui.render()
@@ -1338,6 +1414,7 @@ test('变更文件暂存、取消暂存后跟随 Diff 分组，提交后清空�
     lateDiff()
     await ui.render(); await ui.render()
     assert.equal(title(), '选择文件以查看差异')
+    assert.ok(ui.nodes().some(node => node.args[1]?.className === 'gg-diff-placeholder' && node.args[2] === '尚未选择文件。'))
     assert.ok(!ui.nodes().some(node => String(node.args[2]).includes('late stale diff')))
   } finally {
     ui.cleanup()
@@ -1528,7 +1605,8 @@ test('提交操作刷新忽略旧响应，失败显示诊断并重置确认', as
   await ui.render()
   ui.button('确认补充最近提交').args[1].onClick(); await ui.render(); await ui.render()
   assert.equal(ui.requests.find(request => request.action === 'amend-commit').token, 'new')
-  assert.ok(ui.nodes().some(node => node.args[2] === '暂存区已变化\ndiagnostic details'))
+  assert.ok(ui.nodes().some(node => node.args[2] === '暂存区已变化'))
+  assert.ok(ui.nodes().some(node => node.args[0] === 'code' && node.args[2] === 'diagnostic details'))
   assert.equal(ui.nodes().find(node => node.args[1]?.role === 'status').args[1].className, 'gg-workbench-error')
   assert.equal(ui.button('确认补充最近提交'), undefined)
   ui.cleanup()

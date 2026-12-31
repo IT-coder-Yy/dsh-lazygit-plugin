@@ -8,6 +8,8 @@ const assert = require('node:assert')
 const { EventEmitter } = require('node:events')
 const { existsSync, readFileSync } = require('node:fs')
 const { join } = require('node:path')
+const { Writable } = require('node:stream')
+const { workbenchFont } = require('./helpers')
 const plugin = require('../lib')
 const { helpers } = plugin
 
@@ -71,10 +73,11 @@ test('Client 与 Host 共用唯一 Action 数据契约', () => {
   }
 })
 
-function callHttp(handler, body, extraHeaders = {}, { method = 'POST', peer } = {}) {
+function callHttp(handler, body, extraHeaders = {}, { method = 'POST', peer, url = '/lazygit' } = {}) {
   return new Promise((resolve, reject) => {
     const req = new EventEmitter()
     req.method = method
+    req.url = url
     req.headers = { 'content-type': 'application/json', ...extraHeaders }
     req.destroy = () => req.emit('error', new Error('destroyed'))
     const res = {
@@ -186,6 +189,18 @@ test('redactSecrets 脱敏 URL 凭证与常见令牌', () => {
   assert.match(text, /https:\/\/\*\*\*@example\.com/)
   assert.match(redactAndLimit('x'.repeat(25000)), /输出已截断/)
   assert.ok(redactAndLimit('x'.repeat(25000)).length < 20100)
+})
+
+test('贮藏列表失败时保留 Git 诊断的首尾空白和缩进，并继续脱敏', async () => {
+  const repository = new helpers.GitRepositoryService({
+    resolve: request => request,
+    run: async ({ command }) => command === 'git rev-parse --show-toplevel'
+      ? { exitCode: 0, stdout: { text: '/repo\n' } }
+      : { exitCode: 1, stderr: { text: '  变更\n\t  fatal: 中文.txt?token=example  \n' } },
+  })
+  const result = await repository.getStashes('/repo')
+  assert.strictEqual(result.code, 'GIT_FAILED')
+  assert.strictEqual(result.diagnostics, '  变更\n\t  fatal: 中文.txt?token=[REDACTED]  \n')
 })
 
 test('addPathsOf 剔除 add 的 flags 与 -- 分隔符', () => {
@@ -507,6 +522,41 @@ test('Web 操作复用 DSH Connection 认证，拒绝未登录与不可信来源
     assert.strictEqual(response.body.ok, false)
     assert.strictEqual(checked, 1)
   }
+})
+
+for (const query of ['', '?v=0.868']) test(`字体只从固定路径提供，保留 DSH 认证和跨站检查，不进入 Git 操作（${query || '无参数'}）`, async () => {
+  let route
+  const services = {
+    webServer: { register(definition) { route = definition } },
+    connection: { requestRejection: req => req.headers.cookie ? undefined : 401 },
+    tools: { register() {} },
+  }
+  plugin.apply({ get: key => services[key] })
+  const { url, asset } = workbenchFont()
+  const path = '/' + url + query
+  async function request(url, method = 'GET', headers = {}) {
+    const chunks = []
+    const response = new Writable({ write(chunk, _, done) { chunks.push(chunk); done() } })
+    response.writeHead = (status, fields) => { response.status = status; response.headers = fields }
+    await route.handler({ method, url, headers: { cookie: 'session', ...headers } }, response)
+    return { status: response.status, headers: response.headers, body: Buffer.concat(chunks) }
+  }
+  assert.strictEqual((await request(path, 'GET', { cookie: '' })).status, 401)
+  assert.strictEqual((await request(path, 'GET', { 'sec-fetch-site': 'cross-site' })).status, 403)
+  const post = await callHttp(route.handler, { action: 'state', sessionId: 'test' }, { cookie: 'session' }, { url: path })
+  assert.strictEqual(post.status, 405)
+  assert.strictEqual((await request('/lazygit')).status, 405)
+  assert.strictEqual((await request('/lazygit/fonts/OFL.txt')).status, 405)
+  const head = await request(path, 'HEAD')
+  assert.strictEqual(head.status, 200)
+  assert.strictEqual(head.body.length, 0)
+  const font = await request(path)
+  assert.strictEqual(font.status, 200)
+  assert.deepStrictEqual(font.headers, head.headers)
+  assert.strictEqual(font.headers['Content-Type'], 'font/ttf')
+  assert.strictEqual(font.headers['Content-Length'], font.body.length)
+  assert.match(font.headers['Cache-Control'], /private, max-age=\d+/)
+  assert.ok(font.body.equals(readFileSync(join(__dirname, '..', asset))))
 })
 
 function webRoute(connection, extra = {}) {
