@@ -391,6 +391,11 @@ test('新旧 PowerShell 保留参数原文，通过宿主标准输入发送大�
     assert.match(specs[1].command, /^& '.+' -$/)
     assert.ok(specs[1].stdin.length > 48 * 1024)
     assert.ok(!specs[1].command.includes(content))
+    const message = 'fix: 保留 "hello world"'
+    const quoted = { workdir: '/project', steps: [{ command: `git commit -m '${message}'` }] }
+    assert.equal((await executeProposalSteps(shell, quoted, undefined, policy)).ok, true)
+    assert.equal(specs[2].command, 'git commit -F -')
+    assert.equal(specs[2].stdin, message)
     for (const spec of specs) assert.strictEqual(spec.sandboxPolicy, policy)
   }
 })

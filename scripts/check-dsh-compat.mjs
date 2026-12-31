@@ -157,7 +157,7 @@ try {
   await data('pop-stash', { operationId: randomUUID(), selector: stash.selector, hash: stash.hash })
   assert.equal(readFileSync(join(repo, 'file.txt'), 'utf8'), 'changed\n')
   assert.deepEqual(await data('get-stashes'), [])
-  const message = "test: Git's 中文 ‘兼容’ $HOME"
+  const message = "test: Git's 中文 ‘兼容’ \"hello world\" $HOME"
   await data('stage-all', { operationId: randomUUID() })
   await data('commit', { operationId: randomUUID(), message })
   assert.equal(git('log', '-1', '--format=%s').trim(), message)
