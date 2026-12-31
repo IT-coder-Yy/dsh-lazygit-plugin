@@ -2,7 +2,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { LazyGitAction, ProposalView } from '../shared/contracts'
 import { deriveChecks, quoteShellArg, redactAndLimit } from './command-policy'
 import type { GitRepositoryService, ShellService } from './git-repository-service'
-import type { StoredProposal } from './proposal-service'
+import { matchesProposalWorkdir, STALE_WORKDIR_ERROR, type StoredProposal } from './proposal-service'
 
 type UnknownRecord = Record<string, unknown>
 
@@ -303,28 +303,39 @@ async function dispatchProposalAction(
     return { status: 200, data: { ok: true } }
   }
 
-  // An explicit command workdir may differ from the session's original directory.
+  const pending = (proposal: StoredProposal) => proposal.status === 'pending' && dependencies.latestPending(sessionId) === proposal
   const currentContext = async (proposal: StoredProposal) => {
     const context = await dependencies.repositoryContext(sessionId)
-    return context?.workdir === (proposal.sessionWorkdir ?? proposal.workdir) ? context : null
+    return pending(proposal) && matchesProposalWorkdir(proposal, context?.workdir) ? context : null
   }
-  const stale = { status: 200, data: { ok: false, error: '会话工作目录已变化，此建议已失效；请重新生成建议' } }
+  const stale = (proposal: StoredProposal) => ({
+    status: 200, data: { ok: false, error: pending(proposal) ? STALE_WORKDIR_ERROR : '该提议已不再等待执行' },
+  })
+  const verify = async (proposal: StoredProposal, context: RepositoryContext) => {
+    const verification = await dependencies.verifyProposal(dependencies.shell, proposal, context.policy)
+    if (!await currentContext(proposal)) return null
+    if (verification.verified) {
+      proposal.verified = true
+      proposal.status = 'verified'
+    }
+    if (verification.verified || action === 'verify') await dependencies.flushProposal(sessionId)
+    return verification
+  }
 
   if (action === 'state') {
-    let proposal = dependencies.latestPending(sessionId)
-    const context = proposal?.status === 'pending' ? await currentContext(proposal) : null
-    if (proposal?.status === 'pending' && !context) proposal = null
+    const proposal = dependencies.latestPending(sessionId)
     const chat = await dependencies.chatStatus?.(sessionId, Number(proposal?.analysisRequestedAt) || 0)
-    if (context && proposal?.status === 'pending' && proposal.copied === true && proposal.fingerprint) {
-      const verification = await dependencies.verifyProposal(dependencies.shell, proposal, context.policy)
-      if (verification.verified) {
-        proposal.verified = true
-        proposal.status = 'verified'
-        await dependencies.flushProposal(sessionId)
-      }
-      return { status: 200, data: { ok: true, chat, proposal: dependencies.proposalView(proposal), ...verification } }
-    }
-    return { status: 200, data: { ok: true, chat, proposal: proposal ? dependencies.proposalView(proposal) : null, changed: false, verified: false, partial: false, message: '', changedState: '' } }
+    const state = (item: StoredProposal | null, verification?: ProposalVerification) => ({
+      status: 200,
+      data: { ok: true, chat, proposal: item ? dependencies.proposalView(item) : null, changed: false, verified: false, partial: false, message: '', changedState: '', ...verification },
+    })
+    if (!proposal || proposal.closed) return state(null)
+    if (proposal.status !== 'pending') return state(proposal)
+    const context = await currentContext(proposal)
+    if (!context) return state(null)
+    if (!proposal.copied || !proposal.fingerprint) return state(proposal)
+    const verification = await verify(proposal, context)
+    return verification ? state(proposal, verification) : state(null)
   }
 
   if (action === 'dismiss') {
@@ -344,10 +355,13 @@ async function dispatchProposalAction(
     if (proposal.status !== 'pending') return { status: 200, data: { ok: false, error: '该提议已不再等待执行' } }
     if (proposal.risk === 'hard' && body.confirm !== true) return { status: 200, data: { ok: false, error: '高风险操作：请先勾选“我已了解风险”再复制' } }
     const context = await currentContext(proposal)
-    if (!context) return stale
+    if (!context) return stale(proposal)
     const { policy } = context
-    proposal.fingerprint = await dependencies.captureFingerprint(dependencies.shell, proposal.workdir, policy)
-    proposal.baselineFailed = await dependencies.runChecks(dependencies.shell, proposal.workdir, deriveChecks(proposal.steps.map((step) => step.command)), policy)
+    const fingerprint = await dependencies.captureFingerprint(dependencies.shell, proposal.workdir, policy)
+    const baselineFailed = await dependencies.runChecks(dependencies.shell, proposal.workdir, deriveChecks(proposal.steps.map((step) => step.command)), policy)
+    if (!await currentContext(proposal)) return stale(proposal)
+    proposal.fingerprint = fingerprint
+    proposal.baselineFailed = baselineFailed
     proposal.copied = true
     await dependencies.flushProposal(sessionId)
     return { status: 200, data: { ok: true } }
@@ -358,17 +372,12 @@ async function dispatchProposalAction(
     if (!proposal) return { status: 200, data: { ok: false, error: '找不到该提议' } }
     if (proposal.status !== 'pending') return { status: 200, data: { ok: false, changed: false, verified: false, partial: false, message: '该提议已不再等待手动验证', changedState: '' } }
     const context = await currentContext(proposal)
-    if (!context) return stale
+    if (!context) return stale(proposal)
     if (proposal.copied !== true || !proposal.fingerprint) {
       return { status: 200, data: { ok: true, changed: false, verified: false, partial: false, message: '尚未复制命令或缺少对比基线', changedState: '' } }
     }
-    const verification = await dependencies.verifyProposal(dependencies.shell, proposal, context.policy)
-    if (verification.verified) {
-      proposal.verified = true
-      proposal.status = 'verified'
-    }
-    await dependencies.flushProposal(sessionId)
-    return { status: 200, data: { ok: true, ...verification } }
+    const verification = await verify(proposal, context)
+    return verification ? { status: 200, data: { ok: true, ...verification } } : stale(proposal)
   }
 
   if (action === 'execute') {
