@@ -71,6 +71,19 @@ test('新旧 DSH 登录失效显示相同的双语提示，保留其他 JSON 错
   assert.deepStrictEqual(await rpc(request), legacy)
 })
 
+test('响应解析失败不带出正文，主动取消保持原样', async (t) => {
+  const { rpc, messageText, setLanguage } = loadClientPlugin().__testing
+  const request = { action: 'state', sessionId: 'main' }
+  const abort = new DOMException('已取消', 'AbortError')
+  const responses = [new Response('<PRIVATE>'), new Response('PRIVATE', { status: 503, headers: { 'Content-Type': 'application/json' } }),
+    { json: async () => { throw abort } }]
+  t.mock.method(global, 'fetch', async () => responses.shift())
+  setLanguage('en')
+  await assert.rejects(rpc(request), error => messageText(error.message) === 'Invalid Git workbench response')
+  await assert.rejects(rpc(request), error => messageText(error.message) === 'Git workbench request failed (HTTP 503)')
+  await assert.rejects(rpc(request), error => error === abort)
+})
+
 function mountClient(extraServices = {}, react = {}) {
   const clientPlugin = loadClientPlugin(react)
   const registrations = []
