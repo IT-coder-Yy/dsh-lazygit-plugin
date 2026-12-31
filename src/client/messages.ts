@@ -26,6 +26,8 @@ export const english: Record<string, string> = {
   '读取分析状态失败：请重新登录 DSH 后重试': 'Failed to read analysis status: Sign in to DSH again and retry',
   '上下文同步失败：请重新登录 DSH 后重试': 'Context sync failed: Sign in to DSH again and retry',
   'DSH 拒绝了 Git 工作台的访问请求': 'DSH denied access to the Git workbench',
+  '读取分析状态失败：DSH 拒绝了 Git 工作台的访问请求': 'Failed to read analysis status: DSH denied access to the Git workbench',
+  '上下文同步失败：DSH 拒绝了 Git 工作台的访问请求': 'Context sync failed: DSH denied access to the Git workbench',
   'Git 工作台响应格式无效': 'Invalid Git workbench response',
   '读取分析状态失败：Git 工作台响应格式无效': 'Failed to read analysis status: Invalid Git workbench response',
   '上下文同步失败：Git 工作台响应格式无效': 'Context sync failed: Invalid Git workbench response',

@@ -25,6 +25,7 @@ export function rpc<A extends LazyGitAction>(body: LazyGitRequest<A>, signal?: A
     }
     if (result?.ok === false) {
       if (response.status === 401 && result.error === 'unauthorized') throw responseError(response)
+      if (response.status === 403 && result.error === 'forbidden') throw responseError(response)
     }
     return result as LazyGitResponse<A>
   })
