@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { conflictWorkerCommand } from './conflict-worker'
 import { createStashCommand } from './stash-worker'
 import { proposalSnapshotCommand } from './proposal-snapshot'
@@ -77,6 +78,8 @@ interface MutationRequest {
   sessionId: string
   workdir: string
   operationId: unknown
+  expectedWorktreeId?: unknown
+  workdirCurrent?: () => Promise<boolean>
   signal?: AbortSignal
   sandboxPolicy?: unknown
 }
@@ -89,6 +92,10 @@ const COMMIT_FILE_MAX = 500
 const STASH_MAX = 100
 const MAX_PATHS = 100
 const OPERATION_TTL_MS = 24 * 60 * 60 * 1000
+
+function worktreeChanged<T>() {
+  return errorResult<T>('STATE_CONFLICT', '工作目录已变化，操作已取消。请核对当前仓库后重试', undefined, 'WORKTREE_CHANGED')
+}
 
 function errorResult<T>(code: ActionErrorCode, message: string, diagnostics?: string, reason?: ActionFailureReason): ActionResult<T> {
   return {
@@ -313,13 +320,16 @@ export class GitRepositoryService {
     }
   }
 
-  async getTopLevel(workdir: string, signal?: AbortSignal, sandboxPolicy?: unknown): Promise<ActionResult<{ topLevel: string }>> {
+  async getTopLevel(workdir: string, signal?: AbortSignal, sandboxPolicy?: unknown): Promise<ActionResult<{ topLevel: string; worktreeId: string }>> {
     const result = await this.run(workdir, 'git rev-parse --show-toplevel', 15_000, 4096, signal, sandboxPolicy)
-    const topLevel = redactAndLimit(result.stdout?.text ?? '', 4096).trim()
+    const raw = result.stdout?.text ?? ''
+    const topLevel = redactAndLimit(raw, 4096).trim()
     if (result.exitCode !== 0 || !topLevel || !(/^\/|^[A-Za-z]:[\\/]/.test(topLevel))) {
       return errorResult('NOT_GIT_REPOSITORY', '目标目录不是 Git 仓库', redactAndLimit(outputOf(result), 4096))
     }
-    return { ok: true, data: { topLevel } }
+    // Different worktrees can have the same redacted display path.
+    const worktreeId = createHash('sha256').update(raw).digest('hex')
+    return { ok: true, data: { topLevel, worktreeId } }
   }
 
   async getSummary(workdir: string, signal?: AbortSignal, sandboxPolicy?: unknown): Promise<ActionResult<RepositorySummary>> {
@@ -339,7 +349,7 @@ export class GitRepositoryService {
     return {
       ok: true,
       data: {
-        topLevel: topLevel.data.topLevel,
+        ...topLevel.data,
         branch: redactAndLimit(branchResult.stdout?.text ?? '', 4096).trim(),
         head: redactAndLimit(headResult.stdout?.text ?? '', 4096).trim(),
         status,
@@ -876,6 +886,7 @@ export class GitRepositoryService {
         if (staged.exitCode === 0) return errorResult<T>('STATE_CONFLICT', '没有已暂存的改动，无法提交')
         if (staged.exitCode !== 1) return errorResult<T>('GIT_FAILED', '无法检查暂存区', redactAndLimit(outputOf(staged), 8192))
       }
+      if (request.workdirCurrent && !await request.workdirCurrent()) return worktreeChanged<T>()
       const executed = await this.run(request.workdir, command, 120_000, MUTATION_OUTPUT_MAX_CHARS, request.signal, request.sandboxPolicy)
       if (executed.exitCode !== 0) return errorResult<T>(mutationErrorCode(executed), failureMessage, redactAndLimit(outputOf(executed), 8192))
       const result = await readResult()
@@ -911,7 +922,8 @@ export class GitRepositoryService {
     this.pruneOperations()
     const repository = await this.getTopLevel(request.workdir, request.signal, request.sandboxPolicy)
     if (!repository.ok) return repository
-    const key = request.sessionId + '\u0000' + repository.data.topLevel + '\u0000' + request.operationId
+    if (request.expectedWorktreeId !== undefined && request.expectedWorktreeId !== repository.data.worktreeId) return worktreeChanged<T>()
+    const key = request.sessionId + '\u0000' + repository.data.worktreeId + '\u0000' + request.operationId
     const existing = this.operations.get(key)
     if (existing) return existing.result as Promise<ActionResult<T>>
 

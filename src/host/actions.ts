@@ -266,11 +266,16 @@ async function dispatchRepositoryAction(
     return repository.mutateStash(base, action, body.selector, body.hash, body.name, body.confirmRisk === true)
   }
   if (action === 'get-sync-state') return repository.getSyncState(context.workdir, undefined, context.policy)
-  if (action === 'stage-paths') return repository.stagePaths(base, body.paths)
-  if (action === 'unstage-paths') return repository.unstagePaths(base, body.paths)
-  if (action === 'stage-all') return repository.stageAll(base)
-  if (action === 'unstage-all') return repository.unstageAll(base)
-  if (action === 'commit') return repository.commit(base, body.message)
+  const changes = {
+    ...base,
+    expectedWorktreeId: body.expectedWorktreeId,
+    workdirCurrent: async () => (await dependencies.repositoryContext(sessionId))?.workdir === context.workdir,
+  }
+  if (action === 'stage-paths') return repository.stagePaths(changes, body.paths)
+  if (action === 'unstage-paths') return repository.unstagePaths(changes, body.paths)
+  if (action === 'stage-all') return repository.stageAll(changes)
+  if (action === 'unstage-all') return repository.unstageAll(changes)
+  if (action === 'commit') return repository.commit(changes, body.message)
   if (action === 'create-branch') return repository.createBranch(base, body.name, body.base)
   if (action === 'switch-branch') return repository.switchBranch(base, body.name)
   if (action === 'delete-branch') return repository.deleteBranch(base, body.name, body.force === true, body.confirmRisk === true)
