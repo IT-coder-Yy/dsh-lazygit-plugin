@@ -420,6 +420,7 @@ export const english: Record<string, string> = {
   '删除贮藏成功。': 'Stash dropped.',
   'Git 操作失败': 'Git operation failed',
   '无法确定当前会话的仓库目录': 'Cannot determine this session’s repository directory',
+  '工作目录已变化，操作已取消。请核对当前仓库后重试': 'The working directory changed. The operation was canceled. Check the current repository and try again.',
   '提交说明生成服务不可用': 'Commit message generation is unavailable',
   '该失败记录已不再等待 Agent 分析': 'This failure is no longer awaiting assistant analysis',
   '侧边分析服务不可用': 'Assistant analysis is unavailable',

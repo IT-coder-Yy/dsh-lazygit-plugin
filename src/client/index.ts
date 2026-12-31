@@ -962,7 +962,7 @@ interface SyncTabProps extends RepositoryTabProps {}
       const [collapsedFolders, setCollapsedFolders] = React.useState({})
       const [reviewMode, setReviewMode] = React.useState('review')
       const refreshFeedback = useManualRefreshFeedback()
-      const selectedRef = React.useRef(null as { path: string; staged: boolean } | null)
+      const selectedRef = React.useRef(null as { path: string; staged: boolean; worktreeId?: string } | null)
       const summaryRequestRef = React.useRef({ controller: null, sequence: 0 } as RequestSlot)
       const diffRequestRef = React.useRef({ controller: null, sequence: 0 } as RequestSlot)
       const generationRequestRef = React.useRef({ controller: null, sequence: 0 } as RequestSlot)
@@ -1022,7 +1022,7 @@ interface SyncTabProps extends RepositoryTabProps {}
       const refreshSelection = (nextSummary: RepositorySummary, refreshDiff = false): Promise<boolean> => {
         const selection = selectedRef.current
         if (!selection) return Promise.resolve(true)
-        const file = nextSummary.files.find((entry) => entry.path === selection.path)
+        const file = selection.worktreeId === nextSummary.worktreeId && nextSummary.files.find((entry) => entry.path === selection.path)
         if (!file) {
           cancelTrackedRequest(diffRequestRef)
           selectedRef.current = null
@@ -1033,7 +1033,7 @@ interface SyncTabProps extends RepositoryTabProps {}
         const staged = !/^(?:DD|AU|UD|UA|DU|AA|UU)$/.test(file.indexStatus + file.workTreeStatus)
           && !!file.indexStatus && file.indexStatus !== ' ' && file.indexStatus !== '?'
         const unstaged = (!!file.workTreeStatus && file.workTreeStatus !== ' ') || file.indexStatus === '?'
-        const next = { path: selection.path, staged: selection.staged ? staged : !unstaged }
+        const next = { ...selection, staged: selection.staged ? staged : !unstaged }
         if (next.staged === selection.staged && !refreshDiff) return Promise.resolve(true)
         selectedRef.current = next
         setSelected(next)
@@ -1098,16 +1098,21 @@ interface SyncTabProps extends RepositoryTabProps {}
       }, [])
 
       const runMutation = (action: RepositoryMutationAction, payload: AnyRecord = {}) => {
+        if (!summary) return Promise.resolve(false)
         const description = mutationCommand(action, payload)
         const completeCommand = description ? onCommand(description.label, description.command) : null
         setBusy(true)
         setMutationError(null)
         setMessage('')
         setDiagnostics('')
-        return rpcRepositoryMutation(action, sessionId, payload)
+        return rpcRepositoryMutation(action, sessionId, { ...payload, expectedWorktreeId: summary.worktreeId })
           .then((response) => {
             if (!response || response.ok !== true) {
               if (completeCommand) completeCommand(false)
+              if (response?.reason === 'WORKTREE_CHANGED') {
+                setSummary(null)
+                void load(true)
+              }
               setMutationError({ message: actionError(response), diagnostics: actionDiagnostics(response) })
               onFailure(response as AnyRecord)
               return false
@@ -1128,7 +1133,7 @@ interface SyncTabProps extends RepositoryTabProps {}
       const selectFile = (file: RepositoryFile, staged: boolean) => {
         const path = String(file.path || '')
         if (!path) return
-        const selection = { path, staged }
+        const selection = { path, staged, worktreeId: summary?.worktreeId }
         selectedRef.current = selection
         setSelected(selection)
         void loadDiff(selection)
@@ -2171,7 +2176,7 @@ interface SyncTabProps extends RepositoryTabProps {}
         })
       }
       const content = tab === 'changes'
-        ? React.createElement(GitChangesTab, { sessionId: props.sessionId, intervalFn: props.intervalFn, revision, onChanged: refresh, onCommand: reportCommand, onFailure: handleFailure, onConflicts: () => setTab('conflicts') })
+        ? React.createElement(GitChangesTab, { key: props.sessionId, sessionId: props.sessionId, intervalFn: props.intervalFn, revision, onChanged: refresh, onCommand: reportCommand, onFailure: handleFailure, onConflicts: () => setTab('conflicts') })
         : tab === 'conflicts'
           ? React.createElement(GitConflictsTab, { key: props.sessionId, sessionId: props.sessionId, revision, rpc, onChanged: refresh, onDirty: setConflictDirty, onCommand: reportCommand })
         : tab === 'branches'
