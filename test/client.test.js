@@ -1243,7 +1243,7 @@ test('复制前确认建议仍属于当前工作目录，剪贴板拒绝时不�
   } } }))
   t.mock.method(global, 'fetch', async (_, options) => {
     if (JSON.parse(options.body).action === 'mark-copied') marked++
-    return { json: async () => ({ ok: true, proposal: current }) }
+    return { json: async () => ({ ok: true, proposal: await current }) }
   })
   const ui = stashHarness(null, 'GitDock')
   t.after(ui.cleanup)
@@ -1255,6 +1255,17 @@ test('复制前确认建议仍属于当前工作目录，剪贴板拒绝时不�
   denied = false
   await copy()
   assert.equal(marked, 1)
+  const pending = Promise.withResolvers()
+  current = pending.promise
+  const oldCopy = ui.button('复制命令（手动执行）').args[1].onClick()
+  await ui.render()
+  current = proposal
+  for (const id of ['other', 'stash-ui']) {
+    ui.props.sessionId = id
+    await ui.render(); await ui.render()
+  }
+  pending.resolve(proposal)
+  await oldCopy
   current = null
   await copy()
   assert.deepEqual(writes, ['git status'])
