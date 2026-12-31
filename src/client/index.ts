@@ -863,7 +863,7 @@ interface SyncTabProps extends RepositoryTabProps {}
         }, 1200)
       }
       React.useEffect(() => clearResetTimer, [])
-      return { state, begin, finish }
+      return { state, begin, finish, reset: () => { clearResetTimer(); setState('idle') } }
     }
 
     function operationId(prefix: string): string {
@@ -1728,6 +1728,7 @@ interface SyncTabProps extends RepositoryTabProps {}
       const [remote, setRemote] = React.useState('')
       const [remoteReady, setRemoteReady] = React.useState(false)
       const manualRemote = React.useRef(null as null | { sessionId: string; topLevel: string; branch: string; remote: string })
+      const sessionVersion = React.useRef(0)
       const [rebaseTarget, setRebaseTarget] = React.useState('')
       const [riskAccepted, setRiskAccepted] = React.useState(false)
       const [busy, setBusy] = React.useState(false)
@@ -1794,11 +1795,28 @@ interface SyncTabProps extends RepositoryTabProps {}
       }
 
       React.useEffect(() => {
+        manualRemote.current = null
+        setState(null)
+        setRemote('')
+        setTargets([])
+        setRebaseTarget('')
+        setRiskAccepted(false)
+        setBusy(false)
+        setMessage('')
+        setDiagnostics('')
+        refreshFeedback.reset()
+        return () => { sessionVersion.current++ }
+      }, [sessionId])
+
+      React.useEffect(() => {
         void load()
         return () => cancelTrackedRequest(stateRequestRef)
       }, [sessionId, revision])
 
       const run = (action: 'fetch' | 'pull' | 'push' | 'rebase' | 'rebase-continue' | 'rebase-abort', payload: AnyRecord = {}) => {
+        // Let Git finish, but do not apply its result to another session (even A → B → A).
+        const version = sessionVersion.current
+        const isCurrent = () => version === sessionVersion.current
         const description = mutationCommand(action, payload)
         const completeCommand = description ? onCommand(description.label, description.command) : null
         setBusy(true)
@@ -1807,19 +1825,18 @@ interface SyncTabProps extends RepositoryTabProps {}
         const request = { action, sessionId, operationId: operationId(action), ...payload } as LazyGitRequest<LazyGitAction>
         return (rpc(request) as Promise<AnyRecord>)
           .then(async (response) => {
+            completeCommand?.(response?.ok === true)
+            if (!isCurrent()) return false
             if (!response || response.ok !== true) {
-              if (completeCommand) completeCommand(false)
               setMessage(actionError(response))
               setDiagnostics(actionDiagnostics(response))
-              try {
-                const conflicts = await rpc({ action: 'get-conflicts', sessionId })
-                if (conflicts.ok && conflicts.data.files.length) { props.onConflicts(); onChanged(); return false }
-              } catch { /* Keep the original Git failure visible if the refresh fails. */ }
+              const conflicts = await rpc({ action: 'get-conflicts', sessionId }).catch(() => null)
+              if (!isCurrent()) return false
+              if (conflicts?.ok && conflicts.data.files.length) { props.onConflicts(); onChanged(); return false }
               onFailure(response)
               void load()
               return false
             }
-            if (completeCommand) completeCommand(true)
             setState(response.data as SyncState)
             setRiskAccepted(false)
             onChanged()
@@ -1828,11 +1845,12 @@ interface SyncTabProps extends RepositoryTabProps {}
           })
           .catch((error) => {
             if (completeCommand) completeCommand(false)
+            if (!isCurrent()) return false
             setMessage(errorText(error))
             setDiagnostics('')
             return false
           })
-          .then((succeeded) => { setBusy(false); return succeeded })
+          .finally(() => { if (isCurrent()) setBusy(false) })
       }
 
       const hasRemote = !!(state && state.remotes.length)
@@ -2031,7 +2049,6 @@ interface SyncTabProps extends RepositoryTabProps {}
       }
       React.useEffect(() => {
         setCommandLogs([])
-        commandSeqRef.current = 0
         setPendingAnalysis(null)
         setChatExpanded(false)
         setChat({ running: false, reply: '', error: '' })
@@ -2100,7 +2117,7 @@ interface SyncTabProps extends RepositoryTabProps {}
       }, [props.intervalFn, props.sessionId])
       React.useEffect(() => () => {
         for (const dispose of delayedOpenDisposers.current.splice(0)) dispose()
-      }, [])
+      }, [props.sessionId])
       React.useEffect(() => {
         const element = commandLogBodyRef.current as HTMLElement | null
         if (element) element.scrollTop = element.scrollHeight
