@@ -210,13 +210,17 @@ test('增量上下文不唤醒；不重复同步；取消后补齐；不复制�
   assert.equal(f.parent.session.snapshotEvents().length, 4)
 })
 
-test('侧边会话写工具被拦截，主会话不受影响；执行反馈只发往侧边', async () => {
+test('侧边会话写工具被拦截，主会话不受影响；执行反馈只发往当前目录的侧边会话', async t => {
   const f = fixture(), opened = await f.service.open('main'), child = f.agents.get(opened.sessionId)
   for (const name of ['shell', 'write', 'subagent', 'run_code', 'cua_run_code', 'unknown']) assert.match(f.guards[0]({ agent: child, name }), /点击执行/)
   for (const name of ['read', 'git_propose', 'git_repo_state']) assert.equal(f.guards[0]({ agent: child, name }), undefined)
   assert.equal(f.guards[0]({ agent: f.parent, name: 'shell' }), undefined)
   await f.service.feedback('main', 'proposal-1', { ok: true, command: 'git status' })
   assert.equal(child.inbox.nextTurn.length, 1)
+  let current = true
+  t.mock.method(f.controller, 'resolveAgent', async () => { current = false; return { agent: child } })
+  await f.service.feedback('main', 'proposal-2', { ok: false }, async () => current)
+  assert.equal(child.inbox.nextTurn.length, 1, '恢复助手期间切换目录后不能发送旧的执行结果')
   assert.equal(f.parent.inbox.nextTurn.length, 0)
 })
 

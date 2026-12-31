@@ -110,6 +110,37 @@ test('新版目录切换使旧建议失效，同时保留显式 workdir 和新�
     assert.equal(stale.body.ok, false)
     assert.match(stale.body.error, /工作目录已变化/)
     assert.equal(helpers.findProposal(sessionId, old.proposalId).status, 'dismissed')
+    const feedback = t.mock.method(helpers.SideChatService.prototype, 'feedback')
+    for (const when of ['snapshot', 'running', 'between-steps']) {
+      directory = original
+      const item = await propose(when === 'between-steps' ? { steps: ['git branch first-step', 'git branch compat-test'] } : {})
+      const stored = findProposal(sessionId, item.proposalId)
+      stored.chatSessionId = 'directory-chat'
+      if (when === 'snapshot') {
+        stored.repositorySnapshot = 'unchanged'
+        t.mock.method(helpers.GitRepositoryService.prototype, 'proposalSnapshot', async () => {
+          directory = current
+          return stored.repositorySnapshot
+        }, { times: 1 })
+      } else if (when === 'running') {
+        t.mock.method(helpers.ProposalService.prototype, 'flush', async () => {
+          assert.equal(stored.status, 'running')
+          directory = current
+        }, { times: 1 })
+      } else {
+        const run = services.shell.run
+        t.mock.method(services.shell, 'run', async spec => {
+          const result = await run(spec)
+          if (spec.command.includes('first-step')) directory = current
+          return result
+        })
+      }
+      const blocked = (await execute(item)).body
+      assert.match(blocked.error, /工作目录已变化/, when)
+      assert.deepStrictEqual(blocked.steps.map(step => step.ok), when === 'between-steps' ? [true] : [])
+      assert.deepStrictEqual([stored.status, stored.closed, blocked.analysis], ['dismissed', true, undefined])
+      assert.equal(feedback.mock.callCount(), 0)
+    }
     assert.equal(execFileSync('git', ['branch', '--list', 'compat-test'], { cwd: original, encoding: 'utf8' }), '')
     const explicit = await propose({ workdir: original })
     assert.equal(explicit.workdir, original)
