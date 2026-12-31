@@ -2238,8 +2238,8 @@ interface SyncTabProps extends RepositoryTabProps {}
       const [partialInfo, setPartialInfo] = React.useState(null)
       const [verifyMsg, setVerifyMsg] = React.useState(null)
       const [collapsed, setCollapsed] = React.useState(false)
-      const currentProposalId = React.useRef(null)
-      const scheduledCloses = React.useRef(new Set())
+      const currentProposal = React.useRef(null as { id: string; closing?: boolean } | null)
+      const stateRequestRef = React.useRef({ controller: null, sequence: 0 } as RequestSlot)
       const closeDisposers = React.useRef([])
       const recoveryRefreshDisposers = React.useRef([])
       const deferredRecoveryUntil = React.useRef(0)
@@ -2254,36 +2254,37 @@ interface SyncTabProps extends RepositoryTabProps {}
       }
 
       const doDismiss = (pid: string) => {
+        const active = currentProposal.current
+        if (active?.id !== pid) return
+        const reload = () => { if (active === currentProposal.current) refresh() }
         rpc({ action: 'dismiss', sessionId: String(sessionId), proposalId: pid })
-          .then(refresh)
-          .catch(refresh)
+          .then(reload, reload)
       }
       const scheduleClose = (pid: string) => {
-        if (scheduledCloses.current.has(pid)) return
-        scheduledCloses.current.add(pid)
-        if (timeoutFn) {
-          let dispose: Dispose | void
-          const close = () => {
-            scheduledCloses.current.delete(pid)
-            closeDisposers.current = closeDisposers.current.filter((item: Dispose) => item !== dispose)
-            doDismiss(pid)
-          }
-          dispose = timeoutFn(close, 4000)
-          if (typeof dispose === 'function') closeDisposers.current.push(dispose)
-        } else {
-          scheduledCloses.current.delete(pid)
+        const active = currentProposal.current
+        if (!active || active.closing) return
+        if (!timeoutFn) return doDismiss(pid)
+        active.closing = true
+        let dispose: Dispose | void
+        const close = () => {
+          closeDisposers.current = closeDisposers.current.filter((item: Dispose) => item !== dispose)
+          if (active !== currentProposal.current) return
+          active.closing = false
           doDismiss(pid)
         }
+        dispose = timeoutFn(close, 4000)
+        if (typeof dispose === 'function') closeDisposers.current.push(dispose)
       }
 
       const refresh = () => {
-        rpc({ action: 'state', sessionId: String(sessionId) })
+        const request = beginTrackedRequest(stateRequestRef)
+        rpc({ action: 'state', sessionId: String(sessionId) }, request.signal)
           .then((res) => {
-            if (res && res.ok === true) {
-              const nextId = res.proposal && res.proposal.proposalId ? res.proposal.proposalId : null
-              if (nextId !== currentProposalId.current && Date.now() < deferredRecoveryUntil.current) return
-              if (nextId !== currentProposalId.current) {
-                currentProposalId.current = nextId
+            if (isTrackedRequestCurrent(stateRequestRef, request) && res?.ok === true) {
+              const nextId = res.proposal?.proposalId
+              if (nextId !== currentProposal.current?.id) {
+                if (Date.now() < deferredRecoveryUntil.current) return
+                currentProposal.current = nextId ? { id: nextId } : null
                 resetProposalState()
               }
               setView(res.proposal)
@@ -2308,27 +2309,32 @@ interface SyncTabProps extends RepositoryTabProps {}
               }
             }
           })
-          .catch((err) => { console.log('lazygit state 调用失败', errorText(err)) })
+          .catch((err) => {
+            if (isTrackedRequestCurrent(stateRequestRef, request) && !isAbortError(err)) console.log('lazygit state 调用失败', errorText(err))
+          })
+          .finally(() => {
+            if (isTrackedRequestCurrent(stateRequestRef, request)) stateRequestRef.current.controller = null
+          })
       }
 
       React.useEffect(() => {
-        currentProposalId.current = null
+        setView(null)
         resetProposalState()
         refresh()
-        if (!intervalFn) return undefined
-        const disp = intervalFn(refresh, 1200)
-        return () => { try { if (typeof disp === 'function') disp() } catch (e) { /* ignore */ } }
-        // eslint-disable-next-line react-hooks/exhaustive-deps
+        let disposed = false
+        const stop = intervalFn?.(() => {
+          if (!disposed && !stateRequestRef.current.controller) refresh()
+        }, 1200)
+        return () => {
+          disposed = true
+          cancelTrackedRequest(stateRequestRef)
+          currentProposal.current = null
+          deferredRecoveryUntil.current = 0
+          for (const dispose of [stop, ...closeDisposers.current.splice(0), ...recoveryRefreshDisposers.current.splice(0)]) {
+            try { dispose?.() } catch (e) { /* ignore */ }
+          }
+        }
       }, [sessionId, intervalFn])
-
-      React.useEffect(() => () => {
-        for (const dispose of closeDisposers.current.splice(0)) {
-          try { dispose() } catch (e) { /* ignore */ }
-        }
-        for (const dispose of recoveryRefreshDisposers.current.splice(0)) {
-          try { dispose() } catch (e) { /* ignore */ }
-        }
-      }, [])
 
       if (!view) {
         return React.createElement('div', { className: 'gg-dock' },
@@ -2340,6 +2346,8 @@ interface SyncTabProps extends RepositoryTabProps {}
       }
 
       const proposal: ProposalView = view
+      const active = currentProposal.current
+      const isCurrent = () => active && active === currentProposal.current
       const steps = proposal.steps && proposal.steps.length ? proposal.steps : [{ command: proposal.command, result: null }]
       const isHard = proposal.risk === 'hard'
       const isCopied = proposal.copied === true
@@ -2354,13 +2362,14 @@ interface SyncTabProps extends RepositoryTabProps {}
         : isCopied ? t('待验证') : t('待确认')
 
       const onRun = () => {
-        if (!canRun) return
+        if (!canRun || !isCurrent()) return
         setBusy(true)
         setOutcome(null)
         const finish = props.onCommand?.('执行建议', steps.map(step => step.command).join(' && '))
         rpc({ action: 'execute', sessionId: String(sessionId), proposalId: proposal.proposalId, confirm: understood })
           .then((res) => {
             finish?.(res?.ok === true)
+            if (!isCurrent()) return
             setOutcome(res || { ok: false, error: '无返回' })
             if (res?.feedbackError) setVerifyMsg(res.feedbackError)
             if (res && res.ok === true) scheduleClose(proposal.proposalId)
@@ -2370,6 +2379,7 @@ interface SyncTabProps extends RepositoryTabProps {}
                 deferredRecoveryUntil.current = Date.now() + 1000
                 let dispose: Dispose = () => {}
                 const showRecovery = () => {
+                  if (!isCurrent()) return
                   deferredRecoveryUntil.current = 0
                   recoveryRefreshDisposers.current = recoveryRefreshDisposers.current.filter((item: Dispose) => item !== dispose)
                   refresh()
@@ -2385,33 +2395,40 @@ interface SyncTabProps extends RepositoryTabProps {}
               }
             }
           })
-          .catch((err) => { finish?.(false); setOutcome({ ok: false, error: errorText(err) }) })
-          .then(() => setBusy(false))
+          .catch((err) => {
+            finish?.(false)
+            if (isCurrent()) setOutcome({ ok: false, error: errorText(err) })
+          })
+          .finally(() => { if (isCurrent()) setBusy(false) })
       }
       const onCopy = async () => {
-        if (!canCopy) return
+        if (!canCopy || !isCurrent()) return
         try {
           const nav = typeof navigator !== 'undefined' ? navigator : null
           if (nav && nav.clipboard && typeof nav.clipboard.writeText === 'function') {
             // The user can switch worktrees before the next poll reaches the dock.
             const state = await rpc({ action: 'state', sessionId: String(sessionId) })
+            if (!isCurrent()) return
             if (!state.ok) return setVerifyMsg(state.error)
             const latest = state.proposal
-            if (latest?.proposalId !== proposal.proposalId || currentProposalId.current !== proposal.proposalId ||
-              latest.copied || (latest.status && latest.status !== 'pending')) return refresh()
+            if (latest?.proposalId !== proposal.proposalId || latest.copied || (latest.status && latest.status !== 'pending')) return refresh()
             const text = steps.map((s: AnyRecord) => s.command).join(' && \\\n')
             await nav.clipboard.writeText(text)
+            if (!isCurrent()) return
             const res = await rpc({ action: 'mark-copied', sessionId: String(sessionId), proposalId: proposal.proposalId, confirm: understood })
+            if (!isCurrent()) return
             setVerifyMsg(res.ok ? null : res.error || '无法记录复制状态')
             refresh()
           } else setVerifyMsg('当前环境不支持剪贴板 API，请逐条选择命令后手动复制')
-        } catch (e) { setVerifyMsg('复制失败：' + errorText(e)) }
+        } catch (e) { if (isCurrent()) setVerifyMsg('复制失败：' + errorText(e)) }
       }
       const onVerify = () => {
+        if (!isCurrent()) return
         setVerifyMsg(null)
         setPartialInfo(null)
         rpc({ action: 'verify', sessionId: String(sessionId), proposalId: proposal.proposalId })
           .then((res) => {
+            if (!isCurrent()) return
             if (res && res.verified === true) {
               setRanInfo((res && res.changedState) || '检测到预期结果已达成')
               scheduleClose(proposal.proposalId)
@@ -2421,7 +2438,7 @@ interface SyncTabProps extends RepositoryTabProps {}
               setVerifyMsg(res?.error || res?.message || '未检测到预期结果，看起来还没有执行')
             }
           })
-          .catch((err) => { setVerifyMsg(errorText(err)) })
+          .catch((err) => { if (isCurrent()) setVerifyMsg(errorText(err)) })
       }
 
       const riskLabel = isHard ? t('高风险') : proposal.risk === 'safe' ? t('安全') : t('常规')
