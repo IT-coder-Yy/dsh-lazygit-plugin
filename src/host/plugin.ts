@@ -27,6 +27,7 @@ import {
 import {
   GitRepositoryService,
   isPowerShell,
+  powerShellGitCommand,
   runShell,
   windowsShellFailure,
   type GitRunResult,
@@ -371,9 +372,7 @@ async function executeProposalSteps(shell: ShellService, proposal: StoredProposa
       ok = false
       break
     }
-    const command = isPowerShell(shell)
-      ? 'git ' + validated.args.slice(1).map(quotePowerShellArg).join(' ')
-      : validated.normalized
+    const command = isPowerShell(shell) ? powerShellGitCommand(validated.args) : validated.normalized
     // Snapshot checks, persisting 'running' and preceding steps can all yield to a directory switch.
     if (workdirCurrent && !await workdirCurrent()) return { ok: false, staleWorkdir: true, stepsResult }
     const r = await repository.run(proposal.workdir, command, 120000, 100000, signal, policy)

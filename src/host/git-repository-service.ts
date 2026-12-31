@@ -54,6 +54,16 @@ interface WorkerCommand {
   input?: Record<string, unknown>
 }
 
+type GitCommand = string | { command: string; stdin: string }
+
+export function powerShellGitCommand(args: string[]): GitCommand {
+  // Windows PowerShell 5.1 and Legacy mode strip embedded double quotes from native arguments.
+  if (args.length === 4 && args[1] === 'commit' && args[2] === '-m' && args[3]?.includes('"')) {
+    return { command: 'git commit -F -', stdin: args[3] }
+  }
+  return 'git ' + args.slice(1).map(quotePowerShellArg).join(' ')
+}
+
 export interface ShellService {
   readonly program?: { dialect?: string }
   resolve(request: Record<string, unknown>): unknown
@@ -301,10 +311,10 @@ export class GitRepositoryService {
     return serializeRepository(repository.data.topLevel, task)
   }
 
-  async run(workdir: string, command: string | WorkerCommand, timeoutMs = 20_000, stdoutMaxBytes = 30_000, signal?: AbortSignal, sandboxPolicy?: unknown): Promise<GitRunResult> {
+  async run(workdir: string, command: GitCommand | WorkerCommand, timeoutMs = 20_000, stdoutMaxBytes = 30_000, signal?: AbortSignal, sandboxPolicy?: unknown): Promise<GitRunResult> {
     if (!this.shell) return { exitCode: -1, stderr: { text: 'shell 服务不可用' } }
     try {
-      const execution = typeof command === 'string' ? { command } : this.workerCommand(command, sandboxPolicy)
+      const execution = typeof command === 'string' ? { command } : 'script' in command ? this.workerCommand(command, sandboxPolicy) : command
       const specification = this.shell.resolve({ ...execution, workdir, timeoutMs, stdoutMaxBytes, signal, ...(sandboxPolicy ? { sandboxPolicy } : {}) })
       const result = await runShell(this.shell, specification)
       if ((result.exitCode !== 1 && result.exitCode !== 128) || typeof command !== 'string'
@@ -808,7 +818,10 @@ export class GitRepositoryService {
     if (typeof message !== 'string' || !message.trim() || message.length > 4096 || message.includes('\0')) {
       return errorResult('INVALID_ARGUMENT', '提交信息必须为 1–4096 个字符，且不能包含空字符')
     }
-    return this.mutate(request, 'git commit -m ' + this.quote(message.trim()), true, '提交失败')
+    const command = isPowerShell(this.shell) && message.includes('"')
+      ? powerShellGitCommand(['git', 'commit', '-m', message.trim()])
+      : 'git commit -m ' + this.quote(message.trim())
+    return this.mutate(request, command, true, '提交失败')
   }
 
   async createBranch(request: MutationRequest, name: unknown, base: unknown): Promise<ActionResult<RepositorySummary>> {
@@ -865,7 +878,7 @@ export class GitRepositoryService {
     return { ok: true, data: paths }
   }
 
-  private mutate(request: MutationRequest, command: string, requiresStagedContent = false, failureMessage = 'Git 操作失败'): Promise<ActionResult<RepositorySummary>> {
+  private mutate(request: MutationRequest, command: GitCommand, requiresStagedContent = false, failureMessage = 'Git 操作失败'): Promise<ActionResult<RepositorySummary>> {
     return this.mutateAndRead(request, command, failureMessage, requiresStagedContent, () => this.getSummary(request.workdir, request.signal, request.sandboxPolicy))
   }
 
@@ -875,7 +888,7 @@ export class GitRepositoryService {
 
   private async mutateAndRead<T>(
     request: MutationRequest,
-    command: string,
+    command: GitCommand,
     failureMessage: string,
     requiresStagedContent: boolean,
     readResult: () => Promise<ActionResult<T>>,
