@@ -1366,8 +1366,39 @@ test('复制前确认建议仍属于当前工作目录，剪贴板拒绝时不�
   assert.equal(marked, 1)
 })
 
+test('变更页按显示的工作树提交请求，目录变化后只刷新，不自动重试', async t => {
+  const previous = global.window
+  global.window = { setTimeout, clearTimeout }
+  const ui = stashHarness(null, 'GitChangesTab')
+  ui.props.onFailure = () => {}
+  t.after(() => {
+    ui.cleanup()
+    if (previous === undefined) delete global.window
+    else global.window = previous
+  })
+  const targets = []
+  let worktreeId = 'a'
+  t.mock.method(global, 'fetch', async (_, { body }) => {
+    const request = JSON.parse(body)
+    if (request.action === 'unstage-all') {
+      targets.push(request.expectedWorktreeId)
+      if (request.expectedWorktreeId !== worktreeId) return Response.json({ ok: false, code: 'STATE_CONFLICT', reason: 'WORKTREE_CHANGED', message: '目录已切换' })
+    }
+    return Response.json({ ok: true, data: { worktreeId, topLevel: '/' + worktreeId, files: [] } })
+  })
+  await ui.render(); await ui.render()
+  worktreeId = 'b'
+  await ui.button('全部取消暂存').args[1].onClick()
+  await ui.render(); await ui.render()
+  assert.deepEqual(targets, ['a'])
+  assert.ok(ui.nodes().some(node => node.args[1]?.role === 'alert' && node.args[2] === '目录已切换'))
+  await ui.button('全部取消暂存').args[1].onClick()
+  assert.deepEqual(targets, ['a', 'b'])
+})
+
 test('变更文件暂存、取消暂存后跟随 Diff 分组，提交后清空旧 Diff 并丢弃迟到响应', async () => {
   let files = [{ path: 'a.txt', indexStatus: ' ', workTreeStatus: 'M' }]
+  let refresh, worktreeId = 'a'
   const requests = []
   let lateDiff
   let deferDiff = false
@@ -1382,9 +1413,10 @@ test('变更文件暂存、取消暂存后跟随 Diff 分组，提交后清空�
     if (request.action === 'stage-paths') files = [{ ...files[0], indexStatus: 'M', workTreeStatus: ' ' }]
     if (request.action === 'unstage-paths') files = [{ ...files[0], indexStatus: ' ', workTreeStatus: 'M' }]
     if (request.action === 'commit') files = []
-    return { json: async () => ({ ok: true, data: { files, branch: 'main', topLevel: '/test' } }) }
+    return { json: async () => ({ ok: true, data: { files, branch: 'main', topLevel: '/test', worktreeId } }) }
   }
   const ui = stashHarness(() => { throw new Error('Unexpected injected RPC') }, 'GitChangesTab')
+  ui.props.intervalFn = fn => { refresh = fn }
   ui.props.onFailure = result => assert.fail(JSON.stringify(result))
   const title = () => ui.nodes().find(node => node.args[1]?.className === 'gg-intent').args[2]
   const select = () => ui.nodes().find(node => node.args[1]?.className === 'gg-file-path').args[1].onClick()
@@ -1392,7 +1424,12 @@ test('变更文件暂存、取消暂存后跟随 Diff 分组，提交后清空�
     await ui.render(); await ui.render()
     select()
     await ui.render(); await ui.render()
+    await refresh(); await ui.render()
     assert.equal(title(), 'a.txt（未暂存）')
+    worktreeId = 'b'
+    await refresh(); await ui.render()
+    assert.equal(title(), '选择文件以查看差异')
+    select(); await ui.render()
     ui.button('原始 Diff').args[1].onClick()
     await ui.render()
     await ui.button('暂存').args[1].onClick()
