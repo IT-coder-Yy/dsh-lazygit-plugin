@@ -17,6 +17,7 @@ export type ActionErrorCode =
   | 'INTERNAL_ERROR'
 
 export type ActionFailureReason =
+  | 'WORKTREE_CHANGED'
   | 'CURRENT_BRANCH'
   | 'BRANCH_NOT_FOUND'
   | 'BRANCH_EXISTS'
@@ -68,6 +69,7 @@ export interface RepositoryFile {
 
 export interface RepositorySummary {
   topLevel: string
+  worktreeId?: string
   branch: string
   head: string
   status: string
@@ -159,6 +161,7 @@ export interface BranchSummary {
   name: string
   current: boolean
   upstream: string
+  upstreamRemote?: string
 }
 
 export interface ReferenceSummary {
@@ -317,6 +320,12 @@ export interface ProposalExecutionResponse extends ProposalCommandResponse {
   analysis?: AgentAnalysisRequest
 }
 
+interface WorktreeMutation {
+  sessionId: string
+  operationId: string
+  expectedWorktreeId?: string
+}
+
 export interface LazyGitRequestMap {
   'generate-commit-message': { sessionId: string }
   'side-chat': { sessionId: string }
@@ -348,11 +357,11 @@ export interface LazyGitRequestMap {
   'drop-stash': { sessionId: string; operationId: string; confirmRisk: boolean } & StashTarget
   'branch-stash': { sessionId: string; operationId: string; name: string } & StashTarget
   'get-sync-state': { sessionId: string }
-  'stage-paths': { sessionId: string; operationId: string; paths: string[] }
-  'unstage-paths': { sessionId: string; operationId: string; paths: string[] }
-  'stage-all': { sessionId: string; operationId: string }
-  'unstage-all': { sessionId: string; operationId: string }
-  commit: { sessionId: string; operationId: string; message: string }
+  'stage-paths': WorktreeMutation & { paths: string[] }
+  'unstage-paths': WorktreeMutation & { paths: string[] }
+  'stage-all': WorktreeMutation
+  'unstage-all': WorktreeMutation
+  commit: WorktreeMutation & { message: string }
   'create-branch': { sessionId: string; operationId: string; name: string; base?: string }
   'switch-branch': { sessionId: string; operationId: string; name: string }
   'delete-branch': { sessionId: string; operationId: string; name: string; force?: boolean; confirmRisk?: boolean }

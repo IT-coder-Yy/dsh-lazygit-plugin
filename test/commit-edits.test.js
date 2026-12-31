@@ -42,9 +42,9 @@ test('修改说明：支持多行与引号，保留原树、父提交、暂存�
     f.write('a.txt', 'staged\n'); f.git('add', 'a.txt'); f.write('a.txt', 'unstaged\n')
     f.write('未跟踪.txt', 'untracked\n')
     const index = f.git('write-tree')
-    const message = "fix: '说明' $(touch injected)\n\n正文保留\n# literal comment"
+    const message = "fix: '说明' $(touch injected)\n\n正文保留\n# literal comment\n" + 'x'.repeat(40 * 1024)
     success(await f.edit('amend-message', { message }))
-    assert.equal(f.git('show', '-s', '--format=%B'), message)
+    assert.equal((await f.snapshot()).message, message + '\n')
     assert.equal(f.git('rev-parse', 'HEAD^{tree}'), tree)
     assert.equal(f.git('rev-parse', 'HEAD^'), parent)
     assert.equal(f.git('write-tree'), index)
@@ -98,7 +98,7 @@ test('拒绝未确认、旧 HEAD、旧分支、旧暂存区、非法说明和分
   const f = fixture()
   try {
     const before = f.git('rev-parse', 'HEAD')
-    for (const message of ['', '   ', 'bad\0text', 'bad\rtext', 'x'.repeat(65537)]) {
+    for (const message of ['', '   ', 'bad\0text', 'bad\rtext', 'x'.repeat(48 * 1024 + 1)]) {
       assert.equal((await f.edit('amend-message', { message })).ok, false)
     }
     assert.equal((await f.edit('amend-message', { message: 'new', confirmRisk: false })).code, 'PERMISSION_DENIED')

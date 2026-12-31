@@ -1,6 +1,9 @@
+import { createHash } from 'node:crypto'
 import { conflictWorkerCommand } from './conflict-worker'
 import { createStashCommand } from './stash-worker'
 import { proposalSnapshotCommand } from './proposal-snapshot'
+import { gitWorkerPrelude } from './worker-git'
+import { localRemoteScript, validRemoteName } from './local-remote'
 import type {
   ActionErrorCode,
   ActionFailureReason,
@@ -35,7 +38,7 @@ export type {
   StashSummary,
   SyncState,
 } from '../shared/contracts'
-import { quoteShellArg, redactAndLimit, redactSecrets } from './command-policy'
+import { parseCommand, quotePowerShellArg, quoteShellArg, redactAndLimit, redactSecrets } from './command-policy'
 
 export interface GitRunResult {
   exitCode: number | null
@@ -46,10 +49,33 @@ export interface GitRunResult {
   stderr?: { text?: string }
 }
 
+interface WorkerCommand {
+  script: string
+  input?: Record<string, unknown>
+}
+
+type GitCommand = string | { command: string; stdin: string }
+
+export function powerShellGitCommand(args: string[]): GitCommand {
+  // Windows PowerShell 5.1 and Legacy mode strip embedded double quotes from native arguments.
+  if (args.length === 4 && args[1] === 'commit' && args[2] === '-m' && args[3]?.includes('"')) {
+    return { command: 'git commit -F -', stdin: args[3] }
+  }
+  return 'git ' + args.slice(1).map(quotePowerShellArg).join(' ')
+}
+
 export interface ShellService {
+  readonly program?: { dialect?: string }
   resolve(request: Record<string, unknown>): unknown
   run?(specification: unknown): Promise<GitRunResult>
   execute?(specification: unknown): Promise<{ result(): Promise<GitRunResult> }>
+}
+
+export function isPowerShell(shell?: ShellService): boolean {
+  if (!shell) return false
+  // DSH 0.2 exposes the PowerShell executable before Shell.program was added.
+  const program = shell.program
+  return program ? program.dialect === 'pwsh' : 'pwshPath' in shell
 }
 
 export async function runShell(shell: ShellService, specification: unknown): Promise<GitRunResult> {
@@ -62,6 +88,8 @@ interface MutationRequest {
   sessionId: string
   workdir: string
   operationId: unknown
+  expectedWorktreeId?: unknown
+  workdirCurrent?: () => Promise<boolean>
   signal?: AbortSignal
   sandboxPolicy?: unknown
 }
@@ -74,6 +102,10 @@ const COMMIT_FILE_MAX = 500
 const STASH_MAX = 100
 const MAX_PATHS = 100
 const OPERATION_TTL_MS = 24 * 60 * 60 * 1000
+
+function worktreeChanged<T>() {
+  return errorResult<T>('STATE_CONFLICT', '工作目录已变化，操作已取消。请核对当前仓库后重试', undefined, 'WORKTREE_CHANGED')
+}
 
 function errorResult<T>(code: ActionErrorCode, message: string, diagnostics?: string, reason?: ActionFailureReason): ActionResult<T> {
   return {
@@ -131,14 +163,32 @@ function validBranchName(name: unknown): name is string {
     && !name.endsWith('.lock')
 }
 
-function validRemoteName(name: unknown): name is string {
-  return typeof name === 'string'
-    && name.length > 0
-    && name.length <= 255
-    && /^[A-Za-z0-9][A-Za-z0-9._/-]*$/.test(name)
-    && !name.includes('..')
-    && !name.includes('@{')
-    && !name.endsWith('.lock')
+export function windowsShellFailure(output: string): string | undefined {
+  const cause = /(?:^|[\\/])sh\.exe: \*{3} fatal error - (.+)/im.exec(output)?.[1]
+  if (!cause) return
+  if (/^couldn't create signal pipe, Win32 error 5\b/i.test(cause)) return 'WINDOWS_SIGNAL_PIPE'
+  if (/^NtCreateDirectoryObject\(\\BaseNamedObjects\\msys-[\w.-]+\): 0xC0000022\b/i.test(cause)) return 'WINDOWS_MSYS_INIT'
+}
+
+function localTransportRetry(command: string, result: GitRunResult): WorkerCommand | undefined {
+  // Never replay a partial push, hook failure, timeout or interrupted operation.
+  if (result.timedOut || result.aborted || result.signal || result.stdout?.text?.trim()) return
+  const [first = '', fatal = '', ...rest] = (result.stderr?.text ?? '').trim().split(/\r?\n/)
+  if (!windowsShellFailure(first) || !/^(?:\d+ \[main\] sh \(\d+\) )?(?:[a-z]:[\\/].*[\\/])?sh\.exe:/i.test(first)) return
+  if (!/^fatal: (?:Could not read from remote repository\.|无法读取远程仓库。)$/.test(fatal)) return
+  if (rest.length && !['\nPlease make sure you have the correct access rights\nand the repository exists.',
+    '\n请确认您有正确的访问权限并且仓库存在。'].includes(rest.join('\n'))) return
+  // Only replay simple sync commands whose PowerShell arguments round-trip unchanged.
+  if (/''|[\u2018-\u201b]/.test(command)) return
+  const parsed = parseCommand(command)
+  if (!parsed.ok || !['fetch', 'pull', 'push'].includes(parsed.subcommand)) return
+  const args = parsed.args.slice(1)
+  const offset = (args[0] === 'pull' && args[1] === '--ff-only')
+    || (args[0] === 'push' && (args[1] === '-u' || args[1] === '--set-upstream')) ? 2 : 1
+  const [remote, branch, extra] = args.slice(offset)
+  if (extra !== undefined || (remote !== undefined && !validRemoteName(remote))
+    || (branch !== undefined && !validBranchName(branch))) return
+  return { script: localRemoteScript, input: { args, remote: remote ?? '' } }
 }
 
 function conflictCount(files: RepositoryFile[]): number {
@@ -223,7 +273,30 @@ async function serializeRepository<T>(key: string, task: () => Promise<T>): Prom
 export class GitRepositoryService {
   private readonly operations = new Map<string, { createdAt: number; result: Promise<ActionResult<unknown>> }>()
 
-  constructor(private readonly shell: ShellService | undefined) {}
+  private readonly quote: typeof quoteShellArg
+
+  constructor(private readonly shell: ShellService | undefined) {
+    this.quote = isPowerShell(shell) ? quotePowerShellArg : quoteShellArg
+  }
+
+  private isWindowsWorkspace(policy: unknown): boolean {
+    return process.platform === 'win32' && isPowerShell(this.shell)
+      && (policy as { mode?: string } | undefined)?.mode === 'workspace-write'
+  }
+
+  private workerCommand({ script, input }: WorkerCommand, policy?: unknown) {
+    // Both Shell generations accept stdin. Avoid shell expansion and command
+    // length limits even for a full conflict file, without bypassing the sandbox.
+    const node = this.quote(process.execPath)
+    const pwsh = isPowerShell(this.shell)
+    const desktop = pwsh && process.platform === 'win32' && !!process.versions.electron
+    // Pipe Electron's output so PowerShell waits for the Windows GUI process to finish.
+    const command = (pwsh ? '& ' : '') + node + ' -' + (desktop ? ' | Out-String -Stream' : '')
+    const stdin = gitWorkerPrelude(this.isWindowsWorkspace(policy)) + script
+    if (!input) return { command, stdin }
+    const encoded = Buffer.from(JSON.stringify(input)).toString('base64')
+    return { command, stdin: `const input = JSON.parse(Buffer.from('${encoded}', 'base64').toString());\n${stdin}` }
+  }
 
   async proposalSnapshot(workdir: string, policy?: unknown): Promise<string> {
     const result = await this.run(workdir, proposalSnapshotCommand, 30_000, 4096, undefined, policy)
@@ -238,23 +311,35 @@ export class GitRepositoryService {
     return serializeRepository(repository.data.topLevel, task)
   }
 
-  async run(workdir: string, command: string, timeoutMs = 20_000, stdoutMaxBytes = 30_000, signal?: AbortSignal, sandboxPolicy?: unknown): Promise<GitRunResult> {
+  async run(workdir: string, command: GitCommand | WorkerCommand, timeoutMs = 20_000, stdoutMaxBytes = 30_000, signal?: AbortSignal, sandboxPolicy?: unknown): Promise<GitRunResult> {
     if (!this.shell) return { exitCode: -1, stderr: { text: 'shell 服务不可用' } }
     try {
-      const specification = this.shell.resolve({ command, workdir, timeoutMs, stdoutMaxBytes, signal, ...(sandboxPolicy ? { sandboxPolicy } : {}) })
-      return await runShell(this.shell, specification)
+      const execution = typeof command === 'string' ? { command } : 'script' in command ? this.workerCommand(command, sandboxPolicy) : command
+      const specification = this.shell.resolve({ ...execution, workdir, timeoutMs, stdoutMaxBytes, signal, ...(sandboxPolicy ? { sandboxPolicy } : {}) })
+      const result = await runShell(this.shell, specification)
+      if ((result.exitCode !== 1 && result.exitCode !== 128) || typeof command !== 'string'
+        || signal?.aborted || !this.isWindowsWorkspace(sandboxPolicy)) return result
+      const retry = localTransportRetry(command, result)
+      if (!retry) return result
+      const worker = await this.run(workdir, retry, timeoutMs, stdoutMaxBytes * 2, signal, sandboxPolicy)
+      if (worker.timedOut || worker.aborted) return worker
+      if (worker.exitCode !== 0 || !worker.stdout?.text?.trim()) return result
+      return JSON.parse(worker.stdout.text) as GitRunResult
     } catch (error) {
       return { exitCode: -1, stderr: { text: error instanceof Error ? error.message : String(error) } }
     }
   }
 
-  async getTopLevel(workdir: string, signal?: AbortSignal, sandboxPolicy?: unknown): Promise<ActionResult<{ topLevel: string }>> {
+  async getTopLevel(workdir: string, signal?: AbortSignal, sandboxPolicy?: unknown): Promise<ActionResult<{ topLevel: string; worktreeId: string }>> {
     const result = await this.run(workdir, 'git rev-parse --show-toplevel', 15_000, 4096, signal, sandboxPolicy)
-    const topLevel = redactAndLimit(result.stdout?.text ?? '', 4096).trim()
+    const raw = result.stdout?.text ?? ''
+    const topLevel = redactAndLimit(raw, 4096).trim()
     if (result.exitCode !== 0 || !topLevel || !(/^\/|^[A-Za-z]:[\\/]/.test(topLevel))) {
       return errorResult('NOT_GIT_REPOSITORY', '目标目录不是 Git 仓库', redactAndLimit(outputOf(result), 4096))
     }
-    return { ok: true, data: { topLevel } }
+    // Different worktrees can have the same redacted display path.
+    const worktreeId = createHash('sha256').update(raw).digest('hex')
+    return { ok: true, data: { topLevel, worktreeId } }
   }
 
   async getSummary(workdir: string, signal?: AbortSignal, sandboxPolicy?: unknown): Promise<ActionResult<RepositorySummary>> {
@@ -274,7 +359,7 @@ export class GitRepositoryService {
     return {
       ok: true,
       data: {
-        topLevel: topLevel.data.topLevel,
+        ...topLevel.data,
         branch: redactAndLimit(branchResult.stdout?.text ?? '', 4096).trim(),
         head: redactAndLimit(headResult.stdout?.text ?? '', 4096).trim(),
         status,
@@ -294,22 +379,22 @@ export class GitRepositoryService {
       const hashes: string[] = []
       for (const ref of [comparison.base, comparison.target]) {
         if (typeof ref !== 'string' || !ref || ref.length > 1024 || /[\x00\r\n]/.test(ref)) return errorResult('INVALID_ARGUMENT', 'base 和 target 必须是有效提交引用')
-        const resolved = await this.run(workdir, 'git rev-parse --verify --end-of-options ' + quoteShellArg(ref + '^{commit}'), 15_000, 4096, signal, sandboxPolicy)
+        const resolved = await this.run(workdir, 'git rev-parse --verify --end-of-options ' + this.quote(ref + '^{commit}'), 15_000, 4096, signal, sandboxPolicy)
         const hash = resolved.stdout?.text?.trim()
         if (resolved.exitCode !== 0 || !validCommitHash(hash)) return errorResult('INVALID_ARGUMENT', '无法解析提交引用', redactAndLimit(outputOf(resolved), 4096))
         hashes.push(hash)
       }
       range = ' ' + hashes.join(comparison.mergeBase ? '...' : ' ')
     }
-    const pathArgument = ' --' + (typeof path === 'string' ? ' ' + quoteShellArg(path) : '')
+    const pathArgument = ' --' + (typeof path === 'string' ? ' ' + this.quote(path) : '')
     const command = 'git --literal-pathspecs diff --no-color --no-ext-diff --no-textconv' + (staged ? ' --cached' : '') + range + pathArgument
     const result = await this.run(workdir, command, 20_000, DIFF_MAX_CHARS + 1024, signal, sandboxPolicy)
     if (result.exitCode !== 0) return errorResult('GIT_FAILED', '无法读取 Git Diff', redactAndLimit(outputOf(result), 8192))
     let raw = redactSecrets(result.stdout?.text ?? '')
     if (!comparison && !staged && typeof path === 'string' && raw.length === 0) {
-      const tracked = await this.run(workdir, 'git ls-files --error-unmatch -- ' + quoteShellArg(path), 15_000, 4096, signal, sandboxPolicy)
+      const tracked = await this.run(workdir, 'git ls-files --error-unmatch -- ' + this.quote(path), 15_000, 4096, signal, sandboxPolicy)
       if (tracked.exitCode !== 0) {
-        const untracked = await this.run(workdir, 'git diff --no-color --no-ext-diff --no-textconv --no-index -- /dev/null ' + quoteShellArg(path), 20_000, DIFF_MAX_CHARS + 1024, signal, sandboxPolicy)
+        const untracked = await this.run(workdir, 'git diff --no-color --no-ext-diff --no-textconv --no-index -- /dev/null ' + this.quote(path), 20_000, DIFF_MAX_CHARS + 1024, signal, sandboxPolicy)
         if (untracked.exitCode !== 0 && untracked.exitCode !== 1) {
           return errorResult('GIT_FAILED', '无法读取未跟踪文件的 Diff', redactAndLimit(outputOf(untracked), 8192))
         }
@@ -322,18 +407,21 @@ export class GitRepositoryService {
   async getBranches(workdir: string, signal?: AbortSignal, sandboxPolicy?: unknown): Promise<ActionResult<RepositoryReferences>> {
     const topLevel = await this.getTopLevel(workdir, signal, sandboxPolicy)
     if (!topLevel.ok) return topLevel
-    const branchFormat = '%(HEAD)%09%(refname:lstrip=2)%09%(upstream:short)'
+    const branchFormat = '%(HEAD)%09%(refname:lstrip=2)%09%(upstream:short)%09%(upstream:remotename)'
     const referenceFormat = '%(refname)%09%(refname:short)%09%(objectname:short)%09%(*objectname:short)%09%(subject)'
     const [branchResult, referenceResult] = await Promise.all([
-      this.run(workdir, 'git branch --format=' + quoteShellArg(branchFormat), 15_000, 30_000, signal, sandboxPolicy),
-      this.run(workdir, 'git for-each-ref --format=' + quoteShellArg(referenceFormat) + ' refs/remotes refs/tags', 15_000, 80_000, signal, sandboxPolicy),
+      this.run(workdir, 'git branch --format=' + this.quote(branchFormat), 15_000, 30_000, signal, sandboxPolicy),
+      this.run(workdir, 'git for-each-ref --format=' + this.quote(referenceFormat) + ' refs/remotes refs/tags', 15_000, 80_000, signal, sandboxPolicy),
     ])
     if (branchResult.exitCode !== 0 || referenceResult.exitCode !== 0) {
       return errorResult('GIT_FAILED', '无法读取分支和标签', redactAndLimit(outputOf(branchResult) + '\n' + outputOf(referenceResult), 8192))
     }
     const branches = (branchResult.stdout?.text ?? '').split('\n').filter(Boolean).map((line) => {
-      const [head = '', name = '', upstream = ''] = line.split('\t')
-      return { name: redactAndLimit(name, 512), current: head === '*', upstream: redactAndLimit(upstream, 512) }
+      const [head = '', name = '', upstream = '', upstreamRemote = ''] = line.split('\t')
+      return {
+        name: redactAndLimit(name, 512), current: head === '*', upstream: redactAndLimit(upstream, 512),
+        upstreamRemote: redactAndLimit(upstreamRemote.trim(), 512),
+      }
     })
     const remotes: ReferenceSummary[] = []
     const tags: ReferenceSummary[] = []
@@ -359,8 +447,8 @@ export class GitRepositoryService {
     const logFormat = '%H%x1f%P%x1f%s%x1f%an%x1f%aI'
     const refFormat = '%(objectname)%09%(*objectname)%09%(refname)%09%(HEAD)%09%(upstream:short)'
     const [result, refsResult] = await Promise.all([
-      this.run(workdir, 'git log --date-order -n ' + resolvedLimit + ' --format=' + quoteShellArg(logFormat), 15_000, 80_000, signal, sandboxPolicy),
-      this.run(workdir, 'git for-each-ref --format=' + quoteShellArg(refFormat) + ' refs/heads refs/remotes refs/tags', 15_000, 80_000, signal, sandboxPolicy),
+      this.run(workdir, 'git log --date-order -n ' + resolvedLimit + ' --format=' + this.quote(logFormat), 15_000, 80_000, signal, sandboxPolicy),
+      this.run(workdir, 'git for-each-ref --format=' + this.quote(refFormat) + ' refs/heads refs/remotes refs/tags', 15_000, 80_000, signal, sandboxPolicy),
     ])
     if (result.exitCode !== 0 || refsResult.exitCode !== 0) {
       return errorResult('GIT_FAILED', '无法读取提交记录', redactAndLimit(outputOf(result) + '\n' + outputOf(refsResult), 8192))
@@ -402,7 +490,7 @@ export class GitRepositoryService {
     const format = '%H%x1f%P%x1f%an%x1f%ae%x1f%aI%x1f%cn%x1f%ce%x1f%cI%x1f%s%x1f%b%x1e'
     const metadata = await this.run(
       workdir,
-      'git show -s --no-show-signature --format=' + quoteShellArg(format) + ' ' + quoteShellArg(hash),
+      'git show -s --no-show-signature --format=' + this.quote(format) + ' ' + this.quote(hash),
       15_000,
       COMMIT_DETAIL_MAX_CHARS,
       signal,
@@ -414,7 +502,7 @@ export class GitRepositoryService {
     const parents = (fields[1] ?? '').split(' ').filter(Boolean)
     const comparisonBase = parents[0] ?? null
     const common = '--no-ext-diff --no-textconv --find-renames'
-    const range = comparisonBase ? quoteShellArg(comparisonBase) + ' ' + quoteShellArg(resolvedHash) : quoteShellArg(resolvedHash)
+    const range = comparisonBase ? this.quote(comparisonBase) + ' ' + this.quote(resolvedHash) : this.quote(resolvedHash)
     const [nameStatusResult, numstatResult] = await Promise.all([
       this.run(workdir, comparisonBase
         ? 'git diff ' + common + ' --name-status -z ' + range + ' --'
@@ -450,13 +538,13 @@ export class GitRepositoryService {
     if (!validCommitHash(hash)) return errorResult('INVALID_ARGUMENT', '提交哈希必须是完整的 40 或 64 位十六进制字符')
     const topLevel = await this.getTopLevel(workdir, signal, sandboxPolicy)
     if (!topLevel.ok) return topLevel
-    const parentsResult = await this.run(workdir, 'git show -s --format=%P ' + quoteShellArg(hash), 15_000, 4096, signal, sandboxPolicy)
+    const parentsResult = await this.run(workdir, 'git show -s --format=%P ' + this.quote(hash), 15_000, 4096, signal, sandboxPolicy)
     if (parentsResult.exitCode !== 0) return errorResult('GIT_FAILED', '无法读取提交父节点', redactAndLimit(outputOf(parentsResult), 8192))
     const comparisonBase = (parentsResult.stdout?.text ?? '').trim().split(' ').filter(Boolean)[0] ?? null
     const common = '--no-ext-diff --no-textconv --find-renames --patch'
     const command = comparisonBase
-      ? 'git diff ' + common + ' ' + quoteShellArg(comparisonBase) + ' ' + quoteShellArg(hash) + ' --'
-      : 'git show --format= ' + common + ' ' + quoteShellArg(hash) + ' --'
+      ? 'git diff ' + common + ' ' + this.quote(comparisonBase) + ' ' + this.quote(hash) + ' --'
+      : 'git show --format= ' + common + ' ' + this.quote(hash) + ' --'
     const result = await this.run(workdir, command, 30_000, COMMIT_DIFF_MAX_CHARS + 1024, signal, sandboxPolicy)
     if (result.exitCode !== 0) return errorResult('GIT_FAILED', '无法读取提交 Diff', redactAndLimit(outputOf(result), 8192))
     const raw = redactSecrets(result.stdout?.text ?? '')
@@ -472,7 +560,7 @@ export class GitRepositoryService {
     const format = '%gd%x1f%H%x1f%gs%x1f%an%x1f%aI'
     const result = await this.run(
       workdir,
-      'git stash list --max-count=' + STASH_MAX + ' --format=' + quoteShellArg(format),
+      'git stash list --max-count=' + STASH_MAX + ' --format=' + this.quote(format),
       15_000,
       COMMIT_DETAIL_MAX_CHARS,
       signal,
@@ -498,11 +586,11 @@ export class GitRepositoryService {
     }
     const root = await this.getTopLevel(workdir, signal, sandboxPolicy)
     if (!root.ok) return root
-    const resolved = await this.run(root.data.topLevel, 'git rev-parse --verify ' + quoteShellArg(selector), 15_000, 4096, signal, sandboxPolicy)
+    const resolved = await this.run(root.data.topLevel, 'git rev-parse --verify ' + this.quote(selector), 15_000, 4096, signal, sandboxPolicy)
     if (resolved.exitCode !== 0 || (resolved.stdout?.text ?? '').trim() !== hash) {
       return errorResult('STATE_CONFLICT', '贮藏列表已经变化，请刷新后重新选择')
     }
-    const metadata = await this.run(root.data.topLevel, 'git show -s --format=%P ' + quoteShellArg(hash), 15_000, 4096, signal, sandboxPolicy)
+    const metadata = await this.run(root.data.topLevel, 'git show -s --format=%P ' + this.quote(hash), 15_000, 4096, signal, sandboxPolicy)
     const parents = (metadata.stdout?.text ?? '').trim().split(' ').filter(validCommitHash)
     if (metadata.exitCode !== 0 || parents.length < 2) return errorResult('GIT_FAILED', '无法读取贮藏父节点')
     return { ok: true, data: { topLevel: root.data.topLevel, hash, parents } }
@@ -512,8 +600,8 @@ export class GitRepositoryService {
     const stash = await this.resolveStash(workdir, selector, hash, signal, sandboxPolicy)
     if (!stash.ok) return stash
     const { topLevel, parents } = stash.data
-    const commands = ['git diff --no-ext-diff --no-textconv --no-renames --name-status -z ' + quoteShellArg(parents[0]!) + ' ' + quoteShellArg(stash.data.hash) + ' --']
-    if (parents[2]) commands.push('git diff-tree --root --no-commit-id --no-renames --name-status -r -z ' + quoteShellArg(parents[2]) + ' --')
+    const commands = ['git diff --no-ext-diff --no-textconv --no-renames --name-status -z ' + this.quote(parents[0]!) + ' ' + this.quote(stash.data.hash) + ' --']
+    if (parents[2]) commands.push('git diff-tree --root --no-commit-id --no-renames --name-status -r -z ' + this.quote(parents[2]) + ' --')
     const results = await Promise.all(commands.map((command) => this.run(topLevel, command, 20_000, COMMIT_DETAIL_MAX_CHARS, signal, sandboxPolicy)))
     const failure = results.find((result) => result.exitCode !== 0)
     if (failure) return errorResult('GIT_FAILED', '无法读取贮藏文件', redactAndLimit(outputOf(failure), 8192))
@@ -539,9 +627,9 @@ export class GitRepositoryService {
     if (untracked && !parents[2]) return errorResult('INVALID_ARGUMENT', '该贮藏不包含未跟踪文件')
     const common = '--no-color --no-ext-diff --no-textconv --no-renames --patch '
     const command = untracked
-      ? 'git --literal-pathspecs diff-tree --root --no-commit-id -r ' + common + quoteShellArg(parents[2]!)
-      : 'git --literal-pathspecs diff ' + common + quoteShellArg(parents[0]!) + ' ' + quoteShellArg(stash.data.hash)
-    const result = await this.run(topLevel, command + ' -- ' + quoteShellArg(path), 30_000, DIFF_MAX_CHARS + 1024, signal, sandboxPolicy)
+      ? 'git --literal-pathspecs diff-tree --root --no-commit-id -r ' + common + this.quote(parents[2]!)
+      : 'git --literal-pathspecs diff ' + common + this.quote(parents[0]!) + ' ' + this.quote(stash.data.hash)
+    const result = await this.run(topLevel, command + ' -- ' + this.quote(path), 30_000, DIFF_MAX_CHARS + 1024, signal, sandboxPolicy)
     if (result.exitCode !== 0) return errorResult('GIT_FAILED', '无法读取贮藏 Diff', redactAndLimit(outputOf(result), 8192))
     const raw = redactSecrets(result.stdout?.text ?? '')
     return { ok: true, data: { path, staged: false, diff: raw.slice(0, DIFF_MAX_CHARS), truncated: raw.length > DIFF_MAX_CHARS } }
@@ -587,8 +675,8 @@ export class GitRepositoryService {
       const command = action === 'branch-stash'
         // Restore the saved index verbatim; apply.whitespace=fix/error must not
         // rewrite its content or reject it during stash branch's --index apply.
-        ? 'git -c apply.whitespace=nowarn stash branch ' + quoteShellArg(name as string) + ' ' + quoteShellArg(selector as string)
-        : 'git stash ' + ({ 'apply-stash': 'apply', 'pop-stash': 'pop', 'drop-stash': 'drop' } as const)[action] + ' ' + quoteShellArg(action === 'apply-stash' ? stash.data.hash : selector as string)
+        ? 'git -c apply.whitespace=nowarn stash branch ' + this.quote(name as string) + ' ' + this.quote(selector as string)
+        : 'git stash ' + ({ 'apply-stash': 'apply', 'pop-stash': 'pop', 'drop-stash': 'drop' } as const)[action] + ' ' + this.quote(action === 'apply-stash' ? stash.data.hash : selector as string)
       const result = await this.run(root, command, 120_000, MUTATION_OUTPUT_MAX_CHARS, request.signal, request.sandboxPolicy)
       if (result.exitCode !== 0) return errorResult(mutationErrorCode(result), '贮藏操作未完成；如有冲突，请在“冲突解决”中处理。失败的弹出会保留贮藏。', redactAndLimit(outputOf(result), 8192))
       const summary = await this.getSummary(root, request.signal, request.sandboxPolicy)
@@ -599,10 +687,13 @@ export class GitRepositoryService {
   async getSyncState(workdir: string, signal?: AbortSignal, sandboxPolicy?: unknown): Promise<ActionResult<SyncState>> {
     const summary = await this.getSummary(workdir, signal, sandboxPolicy)
     if (!summary.ok) return summary
+    const rebaseCheck = isPowerShell(this.shell)
+      ? 'if (!(Test-Path -LiteralPath (git rev-parse --git-path rebase-merge) -PathType Container) -and !(Test-Path -LiteralPath (git rev-parse --git-path rebase-apply) -PathType Container)) { exit 1 }'
+      : 'test -d "$(git rev-parse --git-path rebase-merge)" || test -d "$(git rev-parse --git-path rebase-apply)"'
     const [remoteResult, upstreamResult, rebaseResult] = await Promise.all([
       this.run(workdir, 'git remote', 15_000, 20_000, signal, sandboxPolicy),
-      this.run(workdir, 'git rev-parse --abbrev-ref --symbolic-full-name @{upstream}', 15_000, 4096, signal, sandboxPolicy),
-      this.run(workdir, 'test -d "$(git rev-parse --git-path rebase-merge)" || test -d "$(git rev-parse --git-path rebase-apply)"', 15_000, 4096, signal, sandboxPolicy),
+      this.run(workdir, "git rev-parse --abbrev-ref --symbolic-full-name '@{upstream}'", 15_000, 4096, signal, sandboxPolicy),
+      this.run(workdir, rebaseCheck, 15_000, 4096, signal, sandboxPolicy),
     ])
     if (remoteResult.exitCode !== 0) {
       return errorResult('GIT_FAILED', '无法读取远程仓库', redactAndLimit(outputOf(remoteResult), 8192))
@@ -614,7 +705,7 @@ export class GitRepositoryService {
     let ahead = 0
     let behind = 0
     if (upstream) {
-      const counts = await this.run(workdir, 'git rev-list --left-right --count HEAD...@{upstream}', 15_000, 4096, signal, sandboxPolicy)
+      const counts = await this.run(workdir, "git rev-list --left-right --count 'HEAD...@{upstream}'", 15_000, 4096, signal, sandboxPolicy)
       if (counts.exitCode !== 0) return errorResult('GIT_FAILED', '无法计算本地与上游的提交差异', redactAndLimit(outputOf(counts), 8192))
       const [aheadText = '0', behindText = '0'] = (counts.stdout?.text ?? '').trim().split(/\s+/)
       ahead = /^\d+$/.test(aheadText) ? Number(aheadText) : 0
@@ -644,7 +735,7 @@ export class GitRepositoryService {
     const state = await this.getSyncState(request.workdir, request.signal, request.sandboxPolicy)
     if (!state.ok) return state
     if (!state.data.remotes.includes(remote)) return errorResult('STATE_CONFLICT', '远程仓库不存在', undefined, 'NO_REMOTE')
-    return this.mutateSync(request, 'git fetch ' + quoteShellArg(remote), '获取远程更新失败')
+    return this.mutateSync(request, 'git fetch ' + this.quote(remote), '获取远程更新失败')
   }
 
   async pullFfOnly(request: MutationRequest): Promise<ActionResult<SyncState>> {
@@ -666,7 +757,7 @@ export class GitRepositoryService {
       if (state.data.upstream) return errorResult('STATE_CONFLICT', '当前分支已经有上游，请使用普通推送')
       if (!validRemoteName(remote) || !state.data.remotes.includes(remote)) return errorResult('STATE_CONFLICT', '请选择存在的远程仓库', undefined, 'NO_REMOTE')
       if (!validBranchName(branch) || branch !== state.data.branch) return errorResult('INVALID_ARGUMENT', '只能为当前本地分支建立上游')
-      return this.mutateSync(request, 'git push -u ' + quoteShellArg(remote) + ' ' + quoteShellArg(branch), '推送并建立上游失败')
+      return this.mutateSync(request, 'git push -u ' + this.quote(remote) + ' ' + this.quote(branch), '推送并建立上游失败')
     }
     if (!state.data.upstream) return errorResult('STATE_CONFLICT', '当前分支没有上游跟踪分支', undefined, 'NO_UPSTREAM')
     return this.mutateSync(request, 'git push', '推送失败')
@@ -680,9 +771,9 @@ export class GitRepositoryService {
     if (!state.data.branch) return errorResult('STATE_CONFLICT', '分离 HEAD 状态不能开始 Rebase', undefined, 'DETACHED_HEAD')
     if (state.data.rebaseInProgress) return errorResult('STATE_CONFLICT', '已有 Rebase 正在进行', undefined, 'REBASE_IN_PROGRESS')
     if (state.data.dirty) return errorResult('STATE_CONFLICT', 'Rebase 前需要提交或贮藏工作区改动', undefined, 'DIRTY_WORKTREE')
-    const exists = await this.run(request.workdir, 'git rev-parse --verify --quiet ' + quoteShellArg(target + '^{commit}'), 15_000, 4096, request.signal, request.sandboxPolicy)
+    const exists = await this.run(request.workdir, 'git rev-parse --verify --quiet ' + this.quote(target + '^{commit}'), 15_000, 4096, request.signal, request.sandboxPolicy)
     if (exists.exitCode !== 0) return errorResult('STATE_CONFLICT', 'Rebase 目标引用不存在', undefined, 'REF_NOT_FOUND')
-    return this.mutateSync(request, 'git rebase ' + quoteShellArg(target), 'Rebase 失败')
+    return this.mutateSync(request, 'git rebase ' + this.quote(target), 'Rebase 失败')
   }
 
   async continueRebase(request: MutationRequest, confirmRisk: boolean): Promise<ActionResult<SyncState>> {
@@ -691,7 +782,8 @@ export class GitRepositoryService {
     if (!state.ok) return state
     if (!state.data.rebaseInProgress) return errorResult('STATE_CONFLICT', '当前没有正在进行的 Rebase', undefined, 'NO_REBASE_IN_PROGRESS')
     if (state.data.conflictCount > 0) return errorResult('STATE_CONFLICT', '仍有冲突文件，请解决并暂存后再继续', undefined, 'CONFLICTS_PRESENT')
-    return this.mutateSync(request, 'git -c core.editor=true rebase --continue', '继续 Rebase 失败')
+    const editor = this.isWindowsWorkspace(request.sandboxPolicy) ? ':' : 'true'
+    return this.mutateSync(request, `git -c core.editor=${editor} rebase --continue`, '继续 Rebase 失败')
   }
 
   async abortRebase(request: MutationRequest, confirmRisk: boolean): Promise<ActionResult<SyncState>> {
@@ -705,13 +797,13 @@ export class GitRepositoryService {
   async stagePaths(request: MutationRequest, paths: unknown): Promise<ActionResult<RepositorySummary>> {
     const valid = this.validatePaths(paths)
     if (!valid.ok) return valid
-    return this.mutate(request, 'git add -- ' + valid.data.map(quoteShellArg).join(' '), false, '暂存文件失败')
+    return this.mutate(request, 'git add -- ' + valid.data.map(this.quote).join(' '), false, '暂存文件失败')
   }
 
   async unstagePaths(request: MutationRequest, paths: unknown): Promise<ActionResult<RepositorySummary>> {
     const valid = this.validatePaths(paths)
     if (!valid.ok) return valid
-    return this.mutate(request, 'git reset HEAD -- ' + valid.data.map(quoteShellArg).join(' '), false, '取消暂存文件失败')
+    return this.mutate(request, 'git reset HEAD -- ' + valid.data.map(this.quote).join(' '), false, '取消暂存文件失败')
   }
 
   async stageAll(request: MutationRequest): Promise<ActionResult<RepositorySummary>> {
@@ -726,7 +818,10 @@ export class GitRepositoryService {
     if (typeof message !== 'string' || !message.trim() || message.length > 4096 || message.includes('\0')) {
       return errorResult('INVALID_ARGUMENT', '提交信息必须为 1–4096 个字符，且不能包含空字符')
     }
-    return this.mutate(request, 'git commit -m ' + quoteShellArg(message.trim()), true, '提交失败')
+    const command = isPowerShell(this.shell) && message.includes('"')
+      ? powerShellGitCommand(['git', 'commit', '-m', message.trim()])
+      : 'git commit -m ' + this.quote(message.trim())
+    return this.mutate(request, command, true, '提交失败')
   }
 
   async createBranch(request: MutationRequest, name: unknown, base: unknown): Promise<ActionResult<RepositorySummary>> {
@@ -735,7 +830,7 @@ export class GitRepositoryService {
     if (!repository.ok) return repository
     const exists = await this.run(
       request.workdir,
-      'git show-ref --verify --quiet ' + quoteShellArg('refs/heads/' + name),
+      'git show-ref --verify --quiet ' + this.quote('refs/heads/' + name),
       15_000,
       4096,
       request.signal,
@@ -743,12 +838,12 @@ export class GitRepositoryService {
     )
     if (exists.exitCode === 0) return errorResult('STATE_CONFLICT', '同名本地分支已经存在', undefined, 'BRANCH_EXISTS')
     if (exists.exitCode !== 1) return errorResult('GIT_FAILED', '无法检查目标分支是否存在', redactAndLimit(outputOf(exists), 8192))
-    return this.mutate(request, 'git switch -c ' + quoteShellArg(name) + ' ' + quoteShellArg(base), false, '创建分支失败')
+    return this.mutate(request, 'git switch -c ' + this.quote(name) + ' ' + this.quote(base), false, '创建分支失败')
   }
 
   async switchBranch(request: MutationRequest, name: unknown): Promise<ActionResult<RepositorySummary>> {
     if (!validBranchName(name)) return errorResult('INVALID_ARGUMENT', '分支名必须是安全的本地 Git 引用')
-    return this.mutate(request, 'git switch ' + quoteShellArg(name), false, '切换分支失败')
+    return this.mutate(request, 'git switch ' + this.quote(name), false, '切换分支失败')
   }
 
   async deleteBranch(request: MutationRequest, name: unknown, force: boolean, confirmRisk: boolean): Promise<ActionResult<RepositorySummary>> {
@@ -757,7 +852,7 @@ export class GitRepositoryService {
     if (!topLevel.ok) return topLevel
     const [currentResult, existsResult] = await Promise.all([
       this.run(request.workdir, 'git branch --show-current', 15_000, 4096, request.signal, request.sandboxPolicy),
-      this.run(request.workdir, 'git show-ref --verify --quiet ' + quoteShellArg('refs/heads/' + name), 15_000, 4096, request.signal, request.sandboxPolicy),
+      this.run(request.workdir, 'git show-ref --verify --quiet ' + this.quote('refs/heads/' + name), 15_000, 4096, request.signal, request.sandboxPolicy),
     ])
     if (currentResult.exitCode !== 0) return errorResult('GIT_FAILED', '无法检查当前分支', redactAndLimit(outputOf(currentResult), 8192))
     if (redactAndLimit(currentResult.stdout?.text ?? '', 4096).trim() === name) {
@@ -766,10 +861,10 @@ export class GitRepositoryService {
     if (existsResult.exitCode !== 0) return errorResult('STATE_CONFLICT', '要删除的本地分支不存在', undefined, 'BRANCH_NOT_FOUND')
     if (force && !confirmRisk) return errorResult('PERMISSION_DENIED', '强制删除前必须确认未合并提交可能永久丢失')
 
-    const command = 'git branch ' + (force ? '-D' : '-d') + ' -- ' + quoteShellArg(name)
+    const command = 'git branch ' + (force ? '-D' : '-d') + ' -- ' + this.quote(name)
     const deleted = await this.mutate(request, command, false, force ? '强制删除分支失败' : '安全删除分支失败')
     if (deleted.ok || force || deleted.code !== 'GIT_FAILED') return deleted
-    const merged = await this.run(request.workdir, 'git merge-base --is-ancestor ' + quoteShellArg(name) + ' HEAD', 15_000, 4096, request.signal, request.sandboxPolicy)
+    const merged = await this.run(request.workdir, 'git merge-base --is-ancestor ' + this.quote(name) + ' HEAD', 15_000, 4096, request.signal, request.sandboxPolicy)
     if (merged.exitCode === 1) {
       return errorResult('STATE_CONFLICT', '分支包含尚未合并的提交，安全删除已拒绝', deleted.diagnostics, 'UNMERGED_BRANCH')
     }
@@ -783,7 +878,7 @@ export class GitRepositoryService {
     return { ok: true, data: paths }
   }
 
-  private mutate(request: MutationRequest, command: string, requiresStagedContent = false, failureMessage = 'Git 操作失败'): Promise<ActionResult<RepositorySummary>> {
+  private mutate(request: MutationRequest, command: GitCommand, requiresStagedContent = false, failureMessage = 'Git 操作失败'): Promise<ActionResult<RepositorySummary>> {
     return this.mutateAndRead(request, command, failureMessage, requiresStagedContent, () => this.getSummary(request.workdir, request.signal, request.sandboxPolicy))
   }
 
@@ -793,7 +888,7 @@ export class GitRepositoryService {
 
   private async mutateAndRead<T>(
     request: MutationRequest,
-    command: string,
+    command: GitCommand,
     failureMessage: string,
     requiresStagedContent: boolean,
     readResult: () => Promise<ActionResult<T>>,
@@ -804,6 +899,7 @@ export class GitRepositoryService {
         if (staged.exitCode === 0) return errorResult<T>('STATE_CONFLICT', '没有已暂存的改动，无法提交')
         if (staged.exitCode !== 1) return errorResult<T>('GIT_FAILED', '无法检查暂存区', redactAndLimit(outputOf(staged), 8192))
       }
+      if (request.workdirCurrent && !await request.workdirCurrent()) return worktreeChanged<T>()
       const executed = await this.run(request.workdir, command, 120_000, MUTATION_OUTPUT_MAX_CHARS, request.signal, request.sandboxPolicy)
       if (executed.exitCode !== 0) return errorResult<T>(mutationErrorCode(executed), failureMessage, redactAndLimit(outputOf(executed), 8192))
       const result = await readResult()
@@ -839,7 +935,8 @@ export class GitRepositoryService {
     this.pruneOperations()
     const repository = await this.getTopLevel(request.workdir, request.signal, request.sandboxPolicy)
     if (!repository.ok) return repository
-    const key = request.sessionId + '\u0000' + repository.data.topLevel + '\u0000' + request.operationId
+    if (request.expectedWorktreeId !== undefined && request.expectedWorktreeId !== repository.data.worktreeId) return worktreeChanged<T>()
+    const key = request.sessionId + '\u0000' + repository.data.worktreeId + '\u0000' + request.operationId
     const existing = this.operations.get(key)
     if (existing) return existing.result as Promise<ActionResult<T>>
 

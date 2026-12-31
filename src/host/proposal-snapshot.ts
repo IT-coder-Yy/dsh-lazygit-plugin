@@ -1,10 +1,7 @@
-import { quoteShellArg } from './command-policy'
-
 // Hash inside the existing Shell sandbox; include contents even when porcelain status is unchanged.
 const worker = String.raw`
 const fs = require('node:fs'), crypto = require('node:crypto');
-const { execFileSync } = require('node:child_process');
-const git = (...args) => execFileSync('git', args, { maxBuffer: 64 * 1024 * 1024, stdio: ['ignore','pipe','pipe'] });
+const git = (...args) => execGit(args, { maxBuffer: 64 * 1024 * 1024, stdio: ['ignore','pipe','pipe'] });
 process.chdir(git('rev-parse', '--show-toplevel').toString().trim());
 const hash = crypto.createHash('sha256');
 for (const args of [['status','--porcelain=v1','-z','--untracked-files=all'], ['ls-files','--stage','-z'], ['for-each-ref','--format=%(refname) %(objectname)'], ['rev-parse','--verify','HEAD'], ['symbolic-ref','-q','HEAD'], ['config','--local','--null','--list']]) {
@@ -22,4 +19,4 @@ for (const file of new Set(git('ls-files','--cached','--others','--exclude-stand
 }
 console.log(hash.digest('hex'));
 `
-export const proposalSnapshotCommand = 'node -e ' + quoteShellArg(worker)
+export const proposalSnapshotCommand = { script: worker }

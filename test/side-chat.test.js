@@ -73,6 +73,86 @@ test('并发打开幂等；同目录不同主会话隔离；仅初始化模型�
   await assert.rejects(f.service.open(first.sessionId), /嵌套/)
 })
 
+for (const api of ['schemas', 'getAll']) test(`冷恢复时通过 ${api} 在首步前限制助手工具，主会话不受影响`, async () => {
+  const f = fixture({ main: { sessionId: 'restored', baseline: 0 } })
+  const child = f.agent('restored'), tools = f.ctx.get('tools'), restrictions = []
+  tools[api] = scope => {
+    assert.equal(scope, child)
+    return ['bash', 'git_propose', 'git_repo_state', 'write', 'git_diff', 'read_image', 'subagent'].map(name => ({ name }))
+  }
+  if (api === 'getAll') delete tools.schemas
+  tools.restrict = filter => restrictions.push(filter)
+  await f.listeners['agent/created']({ agent: f.parent })
+  assert.deepEqual(restrictions, [])
+  await f.listeners['agent/created']({ agent: child })
+  assert.deepEqual(restrictions, [{ allow: ['git_propose', 'git_repo_state', 'git_diff', 'read_image'] }])
+  await f.service.open('main')
+  assert.equal(restrictions.length, 1)
+})
+
+test('PTC 只公开 run_code 时不放开执行入口或隐藏的工具', async () => {
+  const f = fixture(), tools = f.ctx.get('tools')
+  tools.getAll = () => [{ name: 'run_code' }]
+  tools.getRegistration = () => assert.fail('不应绕过根注册表查询隐藏工具')
+  tools.schemas = () => assert.fail('不应回退到未过滤的旧列表')
+  let restriction
+  tools.restrict = filter => { restriction = filter }
+  const { sessionId } = await f.service.open('main')
+  assert.deepEqual(restriction, { allow: [] })
+  assert.match(f.guards[0]({ agent: f.agents.get(sessionId), name: 'run_code' }), /点击执行/)
+  assert.equal(f.guards[0]({ agent: f.parent, name: 'run_code' }), undefined)
+})
+
+test('PTC 侧聊只为本会话公开仍可见的白名单工具，重复打开不重复安装', async () => {
+  const f = fixture({ main: { sessionId: 'restored', baseline: 0 } })
+  const child = f.agent('restored'), tools = f.ctx.get('tools')
+  const visible = ['run_code', 'write', 'git_repo_state', 'git_diff', 'git_propose', 'read'].map(name => ({ name }))
+  const allowed = visible.slice(2)
+  let root, restriction
+  const get = child.ctx.get
+  child.ctx.get = key => key === 'agentPresets' ? { composedPreset: () => 'ptc' } : get(key)
+  tools.getAll = scope => root && scope === child ? root.getAll(scope) : [{ name: 'run_code' }]
+  tools.getRegistration = () => assert.fail('仅可使用宿主提供的可见工具')
+  tools.restrict = filter => { restriction = filter }
+  tools.setRoot = registry => {
+    assert.equal(root, undefined)
+    root = registry
+    root.include({
+      getAll(scope) { assert.equal(scope, child); return visible },
+      get(name, scope) { return this.getAll(scope).find(tool => tool.name === name) },
+    })
+  }
+  await f.listeners['agent/created']({ agent: child })
+  await f.service.open('main')
+  assert.deepEqual(tools.getAll(child), allowed)
+  assert.deepEqual(restriction.allow, allowed.map(tool => tool.name))
+  assert.deepEqual(tools.getAll(f.parent), [{ name: 'run_code' }])
+  for (const tool of allowed) assert.equal(root.get(tool.name, child), tool)
+  for (const name of ['run_code', 'write', 'read_image']) assert.equal(root.get(name, child), undefined)
+  visible.pop()
+  assert.equal(root.get('read', child), undefined)
+  assert.deepEqual(tools.getAll(child), allowed.slice(0, -1))
+  assert.match(f.guards[0]({ agent: child, name: 'run_code' }), /点击执行/)
+})
+
+test('缺少工具执行保护时拒绝创建助手会话', async () => {
+  const f = fixture()
+  delete f.ctx.get('tools').guard
+  const unsupported = new helpers.SideChatService(f.ctx)
+  await assert.rejects(unsupported.open('main'), /缺少工具执行保护/)
+  assert.deepEqual([...f.agents.keys()], ['main'])
+  assert.deepEqual(f.saved, {})
+})
+
+test('冷会话仅从已持久化的事件分叉，忽略临时补齐的结束事件', async () => {
+  const f = fixture(), query = f.ctx.get('sessionQuery'), observe = query.observeSession
+  f.parent.session.snapshotEvents().push({ seq: 1, type: 'turn/end', data: { reason: { kind: 'cancelled' } } })
+  query.observeSession = async id => ({ ...await observe(id), persistedEventCount: 1 })
+  const { sessionId } = await f.service.open('main')
+  assert.equal(f.saved.main.baseline, 0)
+  assert.deepEqual(f.agents.get(sessionId).session.snapshotEvents(), f.parent.session.snapshotEvents().slice(0, 1))
+})
+
 test('无 inspect 接口时，冷侧会话仍能读取回复并释放观察句柄', async () => {
   const f = fixture(), opened = await f.service.open('main')
   f.agents.get(opened.sessionId).session.snapshotEvents().push({
@@ -130,14 +210,58 @@ test('增量上下文不唤醒；不重复同步；取消后补齐；不复制�
   assert.equal(f.parent.session.snapshotEvents().length, 4)
 })
 
-test('侧边会话写工具被拦截，主会话不受影响；执行反馈只发往侧边', async () => {
+test('侧边会话写工具被拦截，主会话不受影响；执行反馈只发往当前目录的侧边会话', async t => {
   const f = fixture(), opened = await f.service.open('main'), child = f.agents.get(opened.sessionId)
-  for (const name of ['shell', 'write', 'subagent', 'unknown']) assert.match(f.guards[0]({ agent: child, name }), /点击执行/)
+  for (const name of ['shell', 'write', 'subagent', 'run_code', 'cua_run_code', 'unknown']) assert.match(f.guards[0]({ agent: child, name }), /点击执行/)
   for (const name of ['read', 'git_propose', 'git_repo_state']) assert.equal(f.guards[0]({ agent: child, name }), undefined)
   assert.equal(f.guards[0]({ agent: f.parent, name: 'shell' }), undefined)
   await f.service.feedback('main', 'proposal-1', { ok: true, command: 'git status' })
   assert.equal(child.inbox.nextTurn.length, 1)
+  let current = true
+  t.mock.method(f.controller, 'resolveAgent', async () => { current = false; return { agent: child } })
+  await f.service.feedback('main', 'proposal-2', { ok: false }, async () => current)
+  assert.equal(child.inbox.nextTurn.length, 1, '恢复助手期间切换目录后不能发送旧的执行结果')
   assert.equal(f.parent.inbox.nextTurn.length, 0)
+})
+
+test('Windows 信号管道故障只注入反馈，手动分析才唤醒助手且不要求登记修复命令', async () => {
+  const f = fixture()
+  const failure = { code: 'WINDOWS_SIGNAL_PIPE', command: 'git push', message: '推送失败' }
+  const proposal = { sessionId: 'main', proposalId: 'pipe', failure }
+  const persist = async () => {}
+  await f.service.requestAnalysis(proposal, persist)
+  assert.deepEqual(f.saved, {}, '自动分析不应创建侧聊')
+  assert.equal(proposal.analysisRequestedAt, undefined)
+
+  const { sessionId } = await f.service.open('main')
+  const child = f.agents.get(sessionId)
+  await f.service.feedback('main', proposal.proposalId, { ok: false, failure })
+  assert.equal(child.inbox.nextStep.length, 1)
+  assert.equal(child.inbox.nextStep[0].source.proposalId, proposal.proposalId)
+  assert.match(child.inbox.nextStep[0].content[0].text, /WINDOWS_SIGNAL_PIPE/)
+  assert.equal(child.inbox.nextTurn.length, 0)
+
+  proposal.analysisCancelledAt = 123
+  child.status = 'running'
+  assert.equal(await f.service.requestAnalysis(proposal, persist, true), false)
+  child.status = 'idle'
+  child.inbox.nextTurn.push({ role: 'user' })
+  assert.equal(await f.service.requestAnalysis(proposal, persist, true), false)
+  assert.equal(proposal.analysisCancelledAt, 123)
+  assert.equal(proposal.analysisRequestedAt, undefined)
+  assert.deepEqual(child.inbox.nextTurn, [{ role: 'user' }])
+  delete child.inbox.nextTurn
+  assert.equal((await f.service.status('main')).running, false)
+  child.followup = message => { (child.inbox.nextTurn ??= []).push(message) }
+  await f.service.requestAnalysis(proposal, persist, true)
+  assert.equal(proposal.analysisCancelledAt, undefined)
+  assert.ok(proposal.analysisRequestedAt)
+  assert.equal(child.inbox.nextTurn.length, 1)
+  const prompt = child.inbox.nextTurn[0].content[0].text
+  assert.match(prompt, /不要建议切换分支、重试同步/)
+  assert.doesNotMatch(prompt, /调用 git_propose/)
+  await f.service.feedback('main', 'other', { ok: false, failure: { code: 'GIT_FAILED' } })
+  assert.equal(child.inbox.nextTurn[1].source.proposalId, 'other')
 })
 
 test('真实仓库快照识别同状态内容变化、未跟踪文件变化及分支变化', async () => {
@@ -243,7 +367,70 @@ test('侧边提议归属主会话；过期拒绝、成功与重复执行反馈�
     const { execFileSync } = require('node:child_process')
     const branches = execFileSync('git', ['branch', '--list'], { cwd: dir, encoding: 'utf8' })
     assert.match(branches, /fresh/); assert.doesNotMatch(branches, /stale/)
+    const requestCount = requests.length
+    f.agents.delete('main')
+    const stateWithoutParent = await registered.get('git_repo_state').execute({ workdir: dir }, { agent: child })
+    const proposalWithoutParent = await propose('git branch orphan')
+    for (const result of [stateWithoutParent, proposalWithoutParent]) {
+      assert.equal(result.ok, false)
+      assert.match(result.error, /主会话的仓库不可用/)
+    }
+    assert.equal(requests.length, requestCount, '主会话不可用时不能在助手目录或显式传入的目录执行命令')
   } finally { cleanup(dir) }
+})
+
+test('切换目录后不显示、发送或继承旧失败，切回后可重试，显式命令目录仍有效', async t => {
+  const original = createRepo(), other = createRepo(), f = fixture()
+  t.after(() => { cleanup(original); cleanup(other) })
+  let directory = original, handler, propose
+  f.parent.session.header.cwd = original
+  const services = {
+    shell: makeShell(original), workingDirectory: { get: () => directory },
+    tools: { ...f.ctx.get('tools'), register(tool) { if (tool.name === 'git_propose') propose = tool.execute } },
+    connection: { requestRejection: () => undefined }, webServer: { register(route) { handler = route.handler } },
+  }
+  require('../lib').apply({ ...f.ctx, get: key => services[key] ?? f.ctx.get(key) })
+  const post = async (action, args) => {
+    const req = require('node:stream').Readable.from([JSON.stringify({ sessionId: 'main', action, ...args })])
+    let result
+    await handler(Object.assign(req, { method: 'POST', headers: { 'content-type': 'application/json' } }),
+      { writeHead(status) { assert.equal(status, 200) }, end(text) { result = JSON.parse(text) } })
+    return result
+  }
+  const { analysis } = await post('switch-branch', { name: 'missing', operationId: 'missing-branch' })
+  const proposal = helpers.findProposal('main', analysis.proposalId)
+  assert.equal(proposal.sessionWorkdir, undefined)
+  directory = other
+  assert.equal((await post('state')).proposal, null)
+  const analyze = retry => post('request-analysis', { ...analysis, retry })
+  for (const retry of [false, true]) assert.match((await analyze(retry)).error, /工作目录已变化/)
+  assert.equal(f.saved.main, undefined)
+
+  directory = original
+  await post('cancel-analysis', analysis)
+  const cancelled = proposal.analysisCancelledAt
+  assert.ok(cancelled)
+  const flush = helpers.ProposalService.prototype.flush
+  t.mock.method(helpers.ProposalService.prototype, 'flush', async function (id) {
+    await flush.call(this, id)
+    directory = other
+  }, { times: 1 })
+  assert.match((await analyze(true)).error, /工作目录已变化/)
+  const child = f.agents.get(f.saved.main.sessionId)
+  assert.equal(child.inbox.nextTurn.length, 0)
+  assert.equal(proposal.analysisRequestedAt, undefined)
+  assert.equal(proposal.analysisCancelledAt, cancelled)
+  directory = original
+  assert.equal((await analyze(true)).ok, true)
+  assert.equal(child.inbox.nextTurn.length, 1)
+
+  directory = other
+  const next = await propose({ command: 'git switch missing', workdir: original }, { agent: f.parent })
+  assert.equal(helpers.findProposal('main', next.proposalId).failure, undefined)
+  const failed = await post('execute', { proposalId: next.proposalId })
+  assert.equal((await post('state')).proposal.proposalId, next.proposalId)
+  assert.equal((await post('request-analysis', failed.analysis)).ok, true)
+  assert.equal(child.inbox.nextTurn.length, 2)
 })
 
 test('自动分析并发去重、明确追问、取消启动竞态及失败重试', async () => {
@@ -269,6 +456,12 @@ test('自动分析并发去重、明确追问、取消启动竞态及失败重�
   const starting = f.service.requestAnalysis(cancelled, persist)
   cancelled.analysisCancelledAt = Date.now()
   await starting
+  assert.equal(child.inbox.nextTurn.length, 0)
+  const retry = { ...proposal, analysisRequestedAt: 123, analysisCancelledAt: 1 }
+  let writes = 0
+  await f.service.requestAnalysis(retry, async () => { if (++writes === 1) retry.analysisCancelledAt = 2 }, true)
+  assert.equal(retry.analysisCancelledAt, 2)
+  assert.equal(retry.analysisRequestedAt, 123)
   assert.equal(child.inbox.nextTurn.length, 0)
   const next = { ...proposal, analysisRequestedAt: undefined }
   const followup = child.followup

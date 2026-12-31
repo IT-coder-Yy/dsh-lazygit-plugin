@@ -51,40 +51,86 @@ test('工作台与 Git 助手请求保留部署路径前缀和取消信号', asy
   } finally { global.fetch = previous }
 })
 
-test('Client 注册原生右栏标签、工具栏入口并将分析隔离到侧会话', async (t) => {
-  const clientPlugin = loadClientPlugin()
-  assert.deepStrictEqual(clientPlugin.inject, ['slots', 'timer', 'sidebarRight', 'sidebarRightTabs', 'sessions', 'conversation'])
+test('新旧 DSH 登录失效和访问被拒显示相同的双语提示，保留其他 JSON 错误', async (t) => {
+  const { rpc, messageText, setLanguage } = loadClientPlugin().__testing
+  const request = { action: 'state', sessionId: 'main' }
+  const legacy = { ok: false, error: 'forbidden' }
+  const expired = { ok: false, error: 'unauthorized' }
+  const responses = [401, 403, 503].map(status => new Response('private server details', { status }))
+  responses.push(Response.json(legacy, { status: 403 }), Response.json(expired, { status: 401 }),
+    Response.json(expired), Response.json(legacy, { status: 401 }), Response.json(legacy),
+    Response.json({ ok: false, error: 'cross-site request denied' }, { status: 403 }))
+  t.mock.method(global, 'fetch', async () => responses.shift())
+  await assert.rejects(rpc(request), /请重新登录 DSH 后重试/)
+  await assert.rejects(rpc(request), /DSH 拒绝了 Git 工作台的访问请求/)
+  setLanguage('en')
+  await assert.rejects(rpc(request), error => messageText(error.message) === 'Git workbench request failed (HTTP 503)')
+  await assert.rejects(rpc(request), error => error.message === 'DSH 拒绝了 Git 工作台的访问请求'
+    && messageText(error.message) === 'DSH denied access to the Git workbench'
+    && messageText('读取分析状态失败：' + error.message) === 'Failed to read analysis status: DSH denied access to the Git workbench')
+  await assert.rejects(rpc(request), error => error.message === '请重新登录 DSH 后重试'
+    && messageText(error.message) === 'Sign in to DSH again and retry'
+    && messageText('读取分析状态失败：' + error.message) === 'Failed to read analysis status: Sign in to DSH again and retry')
+  assert.deepStrictEqual(await rpc(request), expired)
+  assert.deepStrictEqual(await rpc(request), legacy)
+  assert.deepStrictEqual(await rpc(request), legacy)
+  assert.deepStrictEqual(await rpc(request), { ok: false, error: 'cross-site request denied' })
+})
+
+test('响应解析失败不带出正文，主动取消保持原样', async (t) => {
+  const { rpc, messageText, setLanguage } = loadClientPlugin().__testing
+  const request = { action: 'state', sessionId: 'main' }
+  const abort = new DOMException('已取消', 'AbortError')
+  const responses = [new Response('<PRIVATE>'), new Response('PRIVATE', { status: 503, headers: { 'Content-Type': 'application/json' } }),
+    { json: async () => { throw abort } }]
+  t.mock.method(global, 'fetch', async () => responses.shift())
+  setLanguage('en')
+  await assert.rejects(rpc(request), error => messageText(error.message) === 'Invalid Git workbench response')
+  await assert.rejects(rpc(request), error => messageText(error.message) === 'Git workbench request failed (HTTP 503)')
+  await assert.rejects(rpc(request), error => error === abort)
+})
+
+function mountClient(extraServices = {}, react = {}) {
+  const clientPlugin = loadClientPlugin(react)
   const registrations = []
   const types = []
   const releases = []
   const opened = []
-  const sent = []
   let released = false
-  let closed = 0
   const services = {
     slots: {
       inject: (_name, callback) => callback(),
       register(definition, renderer) { registrations.push({ definition, renderer }); return () => {} },
     },
-    timer: { interval: () => () => {}, timeout: () => () => {} },
     sidebarRightTabs: { register(definition) { types.push(definition); return () => { released = true } } },
     sidebarRight: { openTabIn: (...args) => opened.push(args) },
-    sessions: {
-      scope: (id) => ({ get: key => { assert.strictEqual(key, 'conversation'); return { send: async (text) => { sent.push([id, text]) } } } }),
-      using: async (id, options, fn) => { assert.strictEqual(id, 'git-child-b'); return fn({ ready: Promise.resolve() }) },
-    },
+    sessions: {},
+    ...extraServices,
   }
   clientPlugin.apply({ get: (key) => services[key], effect: (callback) => { releases.push(callback()) } })
+  return {
+    clientPlugin, registrations, types, opened,
+    body: registrations.find(({ definition }) => definition.name === 'sidebar.right.pane.tab'),
+    toolbar: registrations.find(({ definition }) => definition.name === 'conversation.input.left'),
+    release() {
+      for (const release of releases) if (typeof release === 'function') release()
+      assert.strictEqual(released, true)
+    },
+  }
+}
+
+test('Client 注册原生右栏标签、工具栏入口并将分析隔离到侧会话', () => {
+  const { clientPlugin, registrations, types, opened, body, toolbar, release } = mountClient()
+  assert.deepStrictEqual(clientPlugin.inject, ['slots', 'sidebarRight', 'sidebarRightTabs', 'sessions', 'conversation'])
+  let closed = 0
   assert.strictEqual(types[0].id, 'dsh-lazygit-plugin')
   assert.strictEqual(types[0].kind, 'lazygit')
   assert.strictEqual(types[0].title(), 'Git 工作台')
   const title = registrations.find(({ definition }) => definition.name === 'sidebar.right.pane.tab.title').renderer()
   assert.strictEqual(title.args[1].className, 'gg-workbench-tab-title')
   assert.strictEqual(title.args[2], types[0].title())
-  const body = registrations.find(({ definition }) => definition.name === 'sidebar.right.pane.tab')
   assert.strictEqual(body.definition.key, types[0].id)
   assert.ok(!registrations.some(({ definition }) => definition.name === 'details'))
-  const toolbar = registrations.find(({ definition }) => definition.name === 'conversation.input.left')
   const action = toolbar.renderer({ sessionId: 'session-a' })
   action.args[1].openWorkbench('session-a')
   action.args[1].openWorkbench('session-b')
@@ -106,8 +152,62 @@ test('Client 注册原生右栏标签、工具栏入口并将分析隔离到侧�
   assert.strictEqual(panel.args[1].renderChat(true).args[1].collapsed, false)
   tab.visible = false
   assert.strictEqual(body.renderer({ sessionId: 'session-b', useTabInfo: () => ({ tab }) }), null)
-  for (const release of releases) if (typeof release === 'function') release()
-  assert.strictEqual(released, true)
+  release()
+})
+
+test('新旧定时器只选一个，均缺失时仍能轮询和取消', t => {
+  const calls = []
+  const timer = name => ({
+    name,
+    interval(_callback, delay) { calls.push([this.name, 'interval', delay]); return () => calls.push('stop') },
+    timeout(_callback, delay) { calls.push([this.name, 'timeout', delay]); return () => calls.push('cancel') },
+  })
+  const previous = global.window
+  t.after(() => { if (previous === undefined) delete global.window; else global.window = previous })
+  global.window = {
+    setInterval(_callback, delay) { calls.push(['browser', 'interval', delay]); return 1 },
+    clearInterval(id) { assert.equal(id, 1); calls.push('stop') },
+    setTimeout(_callback, delay) { calls.push(['browser', 'timeout', delay]); return 2 },
+    clearTimeout(id) { assert.equal(id, 2); calls.push('cancel') },
+  }
+  const modern = { 'std:timer': timer('modern') }, legacy = { timer: timer('legacy') }
+  for (const [services, source] of [[legacy, 'legacy'], [modern, 'modern'], [{ ...legacy, ...modern }, 'modern'], [{}, 'browser']]) {
+    const { toolbar, body, release } = mountClient(services)
+    const button = toolbar.renderer({ sessionId: 'main' }).args[1]
+    const panel = body.renderer({ sessionId: 'main', useTabInfo: () => ({ tab: { visible: true } }) }).args[1]
+    assert.equal(button.intervalFn, panel.intervalFn)
+    const stop = button.intervalFn(() => {}, 1500)
+    const cancel = panel.timeoutFn(() => {}, 4000)
+    stop()
+    cancel()
+    assert.deepStrictEqual(calls.splice(0), [[source, 'interval', 1500], [source, 'timeout', 4000], 'stop', 'cancel'])
+    release()
+  }
+})
+
+test('侧聊订阅 conversation 子要素，并在退出时释放子会话', async t => {
+  const retained = [], cleanups = []
+  let releases = 0
+  const sessions = {
+    retain(id, options) {
+      retained.push([id, options])
+      return { ready: Promise.resolve(), release: () => { releases++ } }
+    },
+  }
+  t.mock.method(global, 'fetch', async () => Response.json({ ok: true, sessionId: 'child' }))
+  const { toolbar, body, release } = mountClient({ sessions }, {
+    useState: initial => [initial, () => {}],
+    useEffect: effect => cleanups.push(effect()),
+  })
+  const panel = body.renderer({ sessionId: 'main', useTabInfo: () => ({ tab: { visible: true } }) }).args[1]
+  const [SideChat, props] = panel.renderChat(true).args
+  SideChat(props)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepStrictEqual(retained, [['child', { source: 'lazygit', facets: { conversation: true } }]])
+  assert.strictEqual(toolbar.renderer({ sessionId: 'child' }), null)
+  for (const cleanup of cleanups) cleanup?.()
+  assert.equal(releases, 1)
+  release()
 })
 
 test('变更文件按目录树归类，并保留根目录文件', () => {
@@ -697,6 +797,123 @@ function stashHarness(rpc, componentName = 'GitStashesTab') {
   }
 }
 
+test('同步页仅从已配置的远端选择 Fetch 目标，刷新保留有效选择', async t => {
+  let state, references
+  const fetches = []
+  t.mock.method(global, 'fetch', async (_, options) => {
+    const { action, remote } = JSON.parse(options.body)
+    if (action === 'fetch') fetches.push(remote)
+    return { json: async () => action === 'get-branches' ? references : { ok: true, data: state } }
+  })
+  const select = ui => ui.nodes().find(node => node.args[1]?.id === 'gg-sync-remote').args[1]
+  const refresh = async ui => {
+    ui.props.revision++
+    await ui.render(); await ui.render()
+  }
+  for (const [upstream, remotes, tracking, expected, upstreamRemote] of [
+    ['compat-base', ['localtest'], [], 'localtest'],
+    ['team/from-local', ['backup', 'team'], ['team/main'], 'backup'],
+    ['origin/feature/new', ['backup', 'origin'], ['origin/feature/new'], 'origin'],
+    ['remotes/origin/main', ['backup', 'origin'], ['origin/main'], 'origin'],
+    ['release/team/dev', ['backup', 'release/team'], ['release/team/dev'], 'release/team'],
+    ['zeta/team/main', ['backup', 'zeta', 'zeta/team'], ['zeta/team/main'], 'zeta/team', 'zeta/team'],
+    ['zeta/team/main', ['backup', 'zeta', 'zeta/team'], ['zeta/team/main'], 'zeta', 'zeta'],
+    ['zeta/team/main', ['backup', 'zeta'], ['zeta/team/main'], 'backup', 'zeta/team'],
+    ['team/main', ['backup', 'team'], ['team/main'], 'backup', '.'],
+    ['old/main', ['backup'], ['old/main'], 'backup'],
+    ['origin/main', ['backup', 'origin'], null, 'backup'],
+    ['', ['backup', 'origin'], [], 'backup'],
+    ['compat-base', [], [], ''],
+  ]) {
+    state = { branch: 'main', upstream, remotes, conflictCount: 0 }
+    const branches = [{ name: 'main', current: true, upstream, upstreamRemote }]
+    references = tracking
+      ? { ok: true, data: { branches, remotes: tracking.map(name => ({ name })) } }
+      : { ok: false, message: '无法读取分支' }
+    const ui = stashHarness(null, 'GitSyncTab')
+    t.after(ui.cleanup)
+    await refresh(ui)
+    assert.equal(select(ui).value, expected, upstream)
+    assert.equal(ui.button('Fetch').args[1].disabled, !expected)
+    if (!expected) continue
+    ui.button('Fetch').args[1].onClick()
+    await ui.render()
+    assert.deepEqual(fetches.splice(0), [expected])
+  }
+
+  const ui = stashHarness(null, 'GitSyncTab')
+  t.after(ui.cleanup)
+  state = { branch: 'main', upstream: 'origin/main', remotes: ['backup', 'origin'] }
+  references = { ok: true, data: { branches: [{ name: 'main', current: true, upstreamRemote: 'origin' }], remotes: [{ name: 'origin/main' }] } }
+  await refresh(ui)
+  assert.equal(select(ui).value, 'origin')
+  select(ui).onChange({ target: { value: 'backup' } })
+  await refresh(ui)
+  assert.equal(select(ui).value, 'backup')
+  ui.button('Fetch').args[1].onClick()
+  await ui.render()
+  assert.deepEqual(fetches, ['backup'])
+  state.remotes = ['origin']
+  await refresh(ui)
+  assert.equal(select(ui).value, 'origin')
+
+  for (const [sessionId, topLevel, branch, upstreamRemote, manual] of [
+    ['a', '/one', 'main', 'zeta'],
+    ['a', '/one', 'topic', 'zeta/team'],
+    ['a', '/one', 'main', 'zeta', true],
+    ['a', '/two', 'main', 'zeta/team', true],
+    ['b', '/two', 'main', 'zeta', true],
+  ]) {
+    if (manual) select(ui).onChange({ target: { value: 'backup' } })
+    ui.props.sessionId = sessionId
+    state = { topLevel, branch, upstream: 'zeta/team/main', remotes: ['backup', 'zeta', 'zeta/team'] }
+    let finish
+    references = new Promise(resolve => { finish = resolve })
+    await refresh(ui)
+    assert.equal(ui.button('Fetch').args[1].disabled, true)
+    finish({ ok: true, data: { branches: [{ name: branch, current: true, upstreamRemote }], remotes: [{ name: state.upstream }] } })
+    await ui.render(); await ui.render()
+    assert.equal(select(ui).value, upstreamRemote)
+    assert.equal(ui.button('Fetch').args[1].disabled, false)
+    ui.button('Fetch').args[1].onClick()
+    await ui.render()
+    assert.equal(fetches.at(-1), upstreamRemote)
+  }
+})
+
+for (const delayed of ['fetch', 'get-conflicts']) {
+  test('切换会话后忽略迟到的 ' + delayed + ' 回包，Fetch 保留新会话的远端', async t => {
+    const pending = Promise.withResolvers()
+    const calls = []
+    t.mock.method(global, 'fetch', async (_, { body }) => {
+      const { action, sessionId, remote } = JSON.parse(body)
+      calls.push([action, sessionId, remote])
+      if (sessionId === 'stash-ui' && action === delayed) return pending.promise
+      if (action === 'fetch' && sessionId === 'stash-ui') return Response.json({ ok: false })
+      const upstreamRemote = sessionId === 'stash-ui' ? 'origin' : 'fork'
+      return Response.json({ ok: true, data: action === 'get-branches'
+        ? { branches: [{ current: true, name: 'main', upstreamRemote }], remotes: [] }
+        : { branch: 'main', remotes: ['origin', 'fork'] } })
+    })
+    const ui = stashHarness(null, 'GitSyncTab')
+    t.after(ui.cleanup)
+    ui.props.onFailure = ui.props.onConflicts = () => calls.push('failure')
+    await ui.render(); await ui.render()
+    ui.button('Fetch').args[1].onClick(); await ui.render()
+    assert.equal(calls.at(-1)[0], delayed)
+    ui.props.sessionId = 'other'
+    await ui.render(); await ui.render()
+    const busy = ui.button('Fetch').args[1].disabled
+    const count = calls.length
+    pending.resolve(Response.json(delayed === 'fetch' ? { ok: false } : { ok: true, data: { files: ['a'] } }))
+    await ui.render(); await ui.render()
+    ui.button('Fetch').args[1].onClick()
+    assert.deepEqual(calls.slice(count), [['fetch', 'other', 'fork']])
+    assert.equal(busy, false)
+    await ui.render()
+  })
+}
+
 for (const component of ['GitMergeTab', 'GitConflictsTab', 'GitStashesTab', 'GitCommitActions']) {
   test(`${component} 切换语言只翻译提示，多行诊断单独用代码显示`, async () => {
     const diagnostics = '  变更\n\t  fatal: 中文.txt  \n'
@@ -866,6 +1083,66 @@ test('冲突编辑草稿及风险确认在语言切换后保留', async t => {
   } finally { ui.cleanup(); if (previous === undefined) delete global.window; else global.window = previous }
 })
 
+test('慢仓库首次读取期间不重复轮询，完成后恢复，关闭时取消', async t => {
+  const requests = []
+  let poll
+  t.mock.method(global, 'fetch', (_url, { signal }) => new Promise(resolve => requests.push({ signal, resolve })))
+  const ui = stashHarness(() => {}, 'GitChangesTab')
+  ui.props.intervalFn = callback => { poll = callback; return () => {} }
+  const respond = request => request.resolve(Response.json({ ok: true, data: { files: [], branch: 'main', topLevel: '/repo' } }))
+  await ui.render()
+  const skipped = poll()
+  assert.equal(requests.length, 1)
+  assert.equal(requests[0].signal.aborted, false)
+  await skipped
+  respond(requests[0])
+  await ui.render()
+  const next = poll()
+  assert.equal(requests.length, 2)
+  ui.cleanup()
+  assert.equal(requests[1].signal.aborted, true)
+  respond(requests[1])
+  await next
+})
+
+for (const [component, delay] of [['GitWorkbenchPanel', 1200], ['GitWorkbenchAction', 1500], ['GitDock', 1200]]) {
+  test(component + ' 慢建议请求不被轮询中断，切换会话和卸载仍会取消', async t => {
+    const requests = [], opened = []
+    let poll
+    t.mock.method(global, 'fetch', (_, { signal }) => new Promise((resolve, reject) => requests.push({ signal, resolve, reject })))
+    const ui = stashHarness(null, component)
+    Object.assign(ui.props, {
+      openWorkbench: id => opened.push(id), renderChat: () => null,
+      intervalFn(fn, ms) { assert.equal(ms, delay); poll = fn },
+    })
+    await ui.render()
+    poll(); poll()
+    assert.equal(requests.length, 1)
+    assert.equal(requests[0].signal.aborted, false)
+    requests[0].resolve(Response.json({ ok: true, proposal: { proposalId: 'pending', status: 'pending' } }))
+    await ui.render(); await ui.render()
+    if (component === 'GitWorkbenchPanel') assert.equal(ui.button('建议').args[1]['aria-selected'], true)
+    else if (component === 'GitDock') assert.ok(ui.button('直接执行'))
+    else assert.deepEqual(opened, [ui.props.sessionId])
+    poll()
+    ui.props.sessionId = 'other'
+    await ui.render()
+    assert.equal(requests[1].signal.aborted, true)
+    requests[1].reject(new Error('旧会话错误'))
+    await ui.render(); await ui.render()
+    if (component === 'GitDock') assert.ok(!ui.button('直接执行'))
+    assert.ok(!ui.nodes().some(node => node.args[1]?.role === 'alert'))
+    poll()
+    assert.equal(requests.length, 3)
+    requests[2].reject(new Error('暂时离线'))
+    await ui.render()
+    poll()
+    assert.equal(requests.length, 4)
+    ui.cleanup()
+    assert.equal(requests[3].signal.aborted, true)
+  })
+}
+
 test('AI 生成与提交并排；生成中禁用、成功回填、失败保留原文并丢弃迟到响应', async (t) => {
   let files = [], resolveGeneration, calls = 0
   t.mock.method(global, 'fetch', async (_url, options) => {
@@ -1021,8 +1298,107 @@ test('建议状态保留风险确认，成功反馈显示后不能在轮询前�
   } finally { ui.cleanup() }
 })
 
+test('放弃建议后立即刷新，旧轮询和验证回包不能覆盖新建议', async t => {
+  const old = Promise.withResolvers(), verify = Promise.withResolvers()
+  const proposal = { proposalId: 'old', copied: true, command: 'git status' }
+  let poll, reads = 0, signal
+  t.mock.method(global, 'fetch', async (_, options) => {
+    const { action } = JSON.parse(options.body)
+    if (action === 'verify') return verify.promise
+    if (action === 'dismiss') return Response.json({ ok: true })
+    if (++reads === 2) { signal = options.signal; return old.promise }
+    return Response.json({ ok: true, proposal: reads === 1 ? proposal : { proposalId: 'new', command: 'git diff' } })
+  })
+  const ui = stashHarness(null, 'GitDock')
+  t.after(ui.cleanup)
+  ui.props.intervalFn = fn => { poll = fn }
+  ui.props.timeoutFn = () => () => {}
+  await ui.render(); await ui.render()
+  ui.button('重新检测').args[1].onClick()
+  poll()
+  ui.button('放弃建议').args[1].onClick()
+  await ui.render(); await ui.render()
+  assert.equal(reads, 3)
+  old.resolve(Response.json({ ok: true, proposal }))
+  verify.resolve(Response.json({ ok: true, verified: true }))
+  await ui.render(); await ui.render()
+  assert.ok(ui.button('直接执行'))
+  assert.ok(ui.nodes().some(node => node.args[2] === 'git diff'))
+  assert.equal(signal?.aborted, true)
+})
+
+test('复制前确认建议仍属于当前工作目录，剪贴板拒绝时不标记已复制', async t => {
+  const proposal = { proposalId: 'copy', status: 'pending', command: 'git status' }
+  const writes = []
+  let current = proposal, denied = false, marked = 0
+  t.mock.getter(globalThis, 'navigator', () => ({ clipboard: { async writeText(text) {
+    if (denied) throw new Error('denied')
+    writes.push(text)
+  } } }))
+  t.mock.method(global, 'fetch', async (_, options) => {
+    if (JSON.parse(options.body).action === 'mark-copied') marked++
+    return { json: async () => ({ ok: true, proposal: await current }) }
+  })
+  const ui = stashHarness(null, 'GitDock')
+  t.after(ui.cleanup)
+  await ui.render(); await ui.render()
+  const copy = async () => { ui.button('复制命令（手动执行）').args[1].onClick(); await ui.render(); await ui.render() }
+  denied = true
+  await copy()
+  assert.equal(marked, 0)
+  denied = false
+  await copy()
+  assert.equal(marked, 1)
+  const pending = Promise.withResolvers()
+  current = pending.promise
+  const oldCopy = ui.button('复制命令（手动执行）').args[1].onClick()
+  await ui.render()
+  current = proposal
+  for (const id of ['other', 'stash-ui']) {
+    ui.props.sessionId = id
+    await ui.render(); await ui.render()
+  }
+  pending.resolve(proposal)
+  await oldCopy
+  current = null
+  await copy()
+  assert.deepEqual(writes, ['git status'])
+  assert.equal(marked, 1)
+})
+
+test('变更页按显示的工作树提交请求，目录变化后只刷新，不自动重试', async t => {
+  const previous = global.window
+  global.window = { setTimeout, clearTimeout }
+  const ui = stashHarness(null, 'GitChangesTab')
+  ui.props.onFailure = () => {}
+  t.after(() => {
+    ui.cleanup()
+    if (previous === undefined) delete global.window
+    else global.window = previous
+  })
+  const targets = []
+  let worktreeId = 'a'
+  t.mock.method(global, 'fetch', async (_, { body }) => {
+    const request = JSON.parse(body)
+    if (request.action === 'unstage-all') {
+      targets.push(request.expectedWorktreeId)
+      if (request.expectedWorktreeId !== worktreeId) return Response.json({ ok: false, code: 'STATE_CONFLICT', reason: 'WORKTREE_CHANGED', message: '目录已切换' })
+    }
+    return Response.json({ ok: true, data: { worktreeId, topLevel: '/' + worktreeId, files: [] } })
+  })
+  await ui.render(); await ui.render()
+  worktreeId = 'b'
+  await ui.button('全部取消暂存').args[1].onClick()
+  await ui.render(); await ui.render()
+  assert.deepEqual(targets, ['a'])
+  assert.ok(ui.nodes().some(node => node.args[1]?.role === 'alert' && node.args[2] === '目录已切换'))
+  await ui.button('全部取消暂存').args[1].onClick()
+  assert.deepEqual(targets, ['a', 'b'])
+})
+
 test('变更文件暂存、取消暂存后跟随 Diff 分组，提交后清空旧 Diff 并丢弃迟到响应', async () => {
   let files = [{ path: 'a.txt', indexStatus: ' ', workTreeStatus: 'M' }]
+  let refresh, worktreeId = 'a'
   const requests = []
   let lateDiff
   let deferDiff = false
@@ -1037,9 +1413,10 @@ test('变更文件暂存、取消暂存后跟随 Diff 分组，提交后清空�
     if (request.action === 'stage-paths') files = [{ ...files[0], indexStatus: 'M', workTreeStatus: ' ' }]
     if (request.action === 'unstage-paths') files = [{ ...files[0], indexStatus: ' ', workTreeStatus: 'M' }]
     if (request.action === 'commit') files = []
-    return { json: async () => ({ ok: true, data: { files, branch: 'main', topLevel: '/test' } }) }
+    return { json: async () => ({ ok: true, data: { files, branch: 'main', topLevel: '/test', worktreeId } }) }
   }
   const ui = stashHarness(() => { throw new Error('Unexpected injected RPC') }, 'GitChangesTab')
+  ui.props.intervalFn = fn => { refresh = fn }
   ui.props.onFailure = result => assert.fail(JSON.stringify(result))
   const title = () => ui.nodes().find(node => node.args[1]?.className === 'gg-intent').args[2]
   const select = () => ui.nodes().find(node => node.args[1]?.className === 'gg-file-path').args[1].onClick()
@@ -1047,7 +1424,12 @@ test('变更文件暂存、取消暂存后跟随 Diff 分组，提交后清空�
     await ui.render(); await ui.render()
     select()
     await ui.render(); await ui.render()
+    await refresh(); await ui.render()
     assert.equal(title(), 'a.txt（未暂存）')
+    worktreeId = 'b'
+    await refresh(); await ui.render()
+    assert.equal(title(), '选择文件以查看差异')
+    select(); await ui.render()
     ui.button('原始 Diff').args[1].onClick()
     await ui.render()
     await ui.button('暂存').args[1].onClick()
@@ -1346,6 +1728,72 @@ test('压缩合并可完成或中止，存在冲突时阻止完成，中止必�
   ui.cleanup()
 })
 
+test('Windows 同步时 sh.exe 初始化错误直接提示，轮询恢复不自动分析，手动分析后显示新回复', async t => {
+  const failure = { code: 'WINDOWS_SIGNAL_PIPE', command: 'git push origin main', message: 'push failed', stderr: 'Win32 error 5' }
+  const requests = []
+  const raced = Promise.withResolvers()
+  let poll, proposal = null
+  let chat = { running: false, reply: '上一条回复', error: '上一次错误' }
+  t.mock.method(global, 'fetch', async (_, options) => {
+    const request = JSON.parse(options.body)
+    if (request.action === 'state') return { json: async () => ({ ok: true, proposal, chat }) }
+    requests.push(request)
+    if (requests.length === 1) return raced.promise
+    return { json: async () => ({ ok: true }) }
+  })
+  const ui = stashHarness(null, 'GitWorkbenchPanel')
+  t.after(ui.cleanup)
+  Object.assign(ui.props, { renderChat: () => null, intervalFn: fn => { poll = fn } })
+  const text = () => ui.nodes().map(node => node.args[2]).filter(value => typeof value === 'string').join('\n')
+  await ui.render(); await ui.render()
+  const child = ui.nodes().find(node => node.args[1]?.onFailure)
+  child.args[1].onFailure({ ok: false, code: 'GIT_FAILED', failure, analysis: { proposalId: 'direct' } })
+  await ui.render(); await ui.render()
+  assert.match(text(), /Windows 沙箱.*sh\.exe.*信号管道/)
+  assert.match(text(), /本地目录.*HTTP.*系统终端/)
+  assert.match(text(), /git push origin main/)
+  assert.match(text(), /Win32 error 5/)
+  assert.doesNotMatch(text(), /上一条回复|上一次错误/)
+  assert.ok(ui.button('重新分析'))
+
+  proposal = { proposalId: 'restored', status: 'failed', needsAgentAnalysis: true, failure: { ...failure, code: 'WINDOWS_MSYS_INIT', stderr: '0xC0000022' } }
+  chat.running = true
+  poll(); await ui.render(); await ui.render()
+  assert.match(text(), /Windows 沙箱.*sh\.exe.*MSYS/)
+  assert.match(text(), /Git 助手正忙/)
+  assert.equal(ui.button('重新分析').args[1].disabled, true)
+  assert.ok(!ui.button('取消分析'))
+  ui.button('EN').args[1].onClick()
+  poll(); await ui.render(); await ui.render()
+  assert.match(text(), /Windows sandbox.*sh\.exe.*MSYS/)
+  assert.match(text(), /Git assistant is busy/)
+  assert.doesNotMatch(text(), /signal pipe/)
+  assert.match(text(), /local directory.*HTTP.*system terminal/)
+  assert.doesNotMatch(text(), /上一条回复|上一次错误/)
+  assert.deepEqual(requests, [])
+  chat.running = false
+  poll(); await ui.render(); await ui.render()
+  assert.equal(ui.button('Retry analysis').args[1].disabled, false)
+  ui.button('Retry analysis').args[1].onClick()
+  await ui.render()
+  assert.ok(!ui.button('Cancel analysis'))
+  raced.resolve(Response.json({ ok: false, error: 'Git 助手正忙，请稍后重新分析。' }))
+  await ui.render(); await ui.render()
+  assert.match(text(), /Git assistant is busy/)
+  assert.ok(!ui.button('Cancel analysis'))
+  ui.button('Retry analysis').args[1].onClick()
+  await ui.render(); await ui.render()
+  const retry = { action: 'request-analysis', sessionId: ui.props.sessionId, proposalId: 'restored', retry: true }
+  assert.deepEqual(requests, [retry, retry])
+  assert.doesNotMatch(text(), /上一条回复|上一次错误/)
+  proposal.analysisRequestedAt = Date.now()
+  chat = { running: false, reply: '手动分析结果' }
+  poll(); await ui.render(); await ui.render()
+  assert.match(text(), /手动分析结果/)
+  assert.doesNotMatch(text(), /Windows sandbox/)
+  assert.equal(requests.length, 2)
+})
+
 test('建议页聊天默认折叠，错误自动分析一次，展示追问，取消后不重启并允许重试', async t => {
   const slots = [], effects = [], requests = []
   let cursor = 0, tree, poll
@@ -1355,10 +1803,16 @@ test('建议页聊天默认折叠，错误自动分析一次，展示追问，�
     useEffect(effect, deps = []) { const i = cursor++, before = slots[i]; if (!before || deps.some((x, n) => !Object.is(x, before.deps[n]))) effects.push(() => { before?.cleanup?.(); slots[i] = { deps, cleanup: effect() } }) },
   }).__testing.GitWorkbenchPanel
   const proposal = { proposalId: 'failure-ui', status: 'failed', needsAgentAnalysis: true, failure: { command: 'git switch missing', message: 'invalid reference' } }
+  const automatic = Promise.withResolvers()
   let running = false, reply = ''
   t.mock.method(global, 'fetch', async (_, options) => {
     const request = JSON.parse(options.body); requests.push(request)
-    if (request.action === 'request-analysis') { proposal.analysisRequestedAt = Date.now(); delete proposal.analysisCancelledAt; running = true }
+    if (request.action === 'request-analysis') {
+      proposal.analysisRequestedAt = Date.now()
+      delete proposal.analysisCancelledAt
+      running = true
+      if (!request.retry) return automatic.promise
+    }
     if (request.action === 'cancel-analysis') { proposal.analysisCancelledAt = Date.now(); running = false; reply = '' }
     return { json: async () => request.action === 'state' ? { ok: true, proposal, chat: { running, reply } } : { ok: true } }
   })
@@ -1371,6 +1825,7 @@ test('建议页聊天默认折叠，错误自动分析一次，展示追问，�
     assert.equal(requests.filter(r => r.action === 'request-analysis').length, 1)
     assert.equal(nodes(tree).find(n => n.args[0] === 'chat').args[1].hidden, true)
     assert.ok(button('取消分析'))
+    automatic.resolve(Response.json({ ok: true }))
     poll(); await render(); await render()
     assert.equal(requests.filter(r => r.action === 'request-analysis').length, 1)
     button('取消分析').args[1].onClick(); await render(); poll(); await render(); await render()

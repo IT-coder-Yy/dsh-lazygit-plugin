@@ -45,7 +45,7 @@ function callHttp(handler, body) {
   })
 }
 
-test('新版目录切换使旧建议失效，同时保留显式 workdir 和新建议执行能力', async () => {
+test('新版目录切换使旧建议失效，同时保留显式 workdir 和新建议执行能力', async t => {
   const original = createRepo(), current = createRepo(), registered = new Map()
   let directory = original, route
   const sessionId = 'directory-switch', session = { header: { cwd: original } }
@@ -62,25 +62,168 @@ test('新版目录切换使旧建议失效，同时保留显式 workdir 和新�
     const exec = { agent: { id: sessionId, session } }
     const propose = args => registered.get('git_propose').execute({ intent: '创建分支', explanation: '目录测试', command: 'git branch compat-test', ...args }, exec)
     const execute = proposal => callHttp(route.handler, { action: 'execute', sessionId, proposalId: proposal.proposalId })
+    const manual = async (action, proposal) => (await callHttp(route.handler, { action, sessionId, proposalId: proposal.proposalId })).body
+    const copied = await propose({ command: 'git add -- a.txt' })
+    assert.equal(copied.ok, true, copied.error)
+    const pending = findProposal(sessionId, copied.proposalId)
+    t.mock.method(helpers.SideChatService.prototype, 'status', async () => {
+      directory = current
+      return { running: false, reply: '' }
+    }, { times: 1 })
+    assert.equal((await manual('state', copied)).proposal, null)
+
+    const duringCheck = async (action, change = () => { directory = current }) => {
+      directory = original
+      const run = services.shell.run
+      services.shell.run = async spec => {
+        const result = await run(spec)
+        if (spec.command.startsWith('git diff --cached --quiet')) await change()
+        return result
+      }
+      try { return await manual(action, copied) } finally { services.shell.run = run }
+    }
+    assert.equal((await duringCheck('mark-copied')).ok, false)
+    assert.deepStrictEqual([pending.copied, pending.fingerprint, pending.baselineFailed], [false, null, undefined])
+    directory = original
+    assert.equal((await manual('mark-copied', copied)).ok, true)
+    directory = current
+    fs.writeFileSync(path.join(original, 'a.txt'), 'manual change\n')
+    execFileSync('git', ['add', 'a.txt'], { cwd: original })
+    assert.equal((await manual('state', copied)).proposal, null)
+    assert.equal((await manual('verify', copied)).ok, false)
+    assert.equal((await duringCheck('verify')).ok, false)
+    const auto = await duringCheck('state')
+    assert.deepStrictEqual([auto.proposal, auto.verified, auto.changedState], [null, false, ''])
+    assert.equal(pending.status, 'pending')
+    assert.equal((await duringCheck('verify', () => manual('dismiss', copied))).ok, false)
+    assert.equal(pending.status, 'dismissed')
+    directory = original
     const old = await propose({})
     assert.equal(old.ok, true)
     directory = current
     const state = await registered.get('git_repo_state').execute({}, exec)
     assert.equal(state.workdir, current)
     assert.equal((await callHttp(route.handler, { action: 'get-summary', sessionId })).body.data.topLevel, current)
+    assert.equal((await manual('mark-copied', old)).ok, false)
+    assert.equal(helpers.findProposal(sessionId, old.proposalId).copied, false)
     const stale = await execute(old)
     assert.equal(stale.body.ok, false)
     assert.match(stale.body.error, /工作目录已变化/)
     assert.equal(helpers.findProposal(sessionId, old.proposalId).status, 'dismissed')
+    const feedback = t.mock.method(helpers.SideChatService.prototype, 'feedback')
+    for (const when of ['snapshot', 'running', 'between-steps']) {
+      directory = original
+      const item = await propose(when === 'between-steps' ? { steps: ['git branch first-step', 'git branch compat-test'] } : {})
+      const stored = findProposal(sessionId, item.proposalId)
+      stored.chatSessionId = 'directory-chat'
+      if (when === 'snapshot') {
+        stored.repositorySnapshot = 'unchanged'
+        t.mock.method(helpers.GitRepositoryService.prototype, 'proposalSnapshot', async () => {
+          directory = current
+          return stored.repositorySnapshot
+        }, { times: 1 })
+      } else if (when === 'running') {
+        t.mock.method(helpers.ProposalService.prototype, 'flush', async () => {
+          assert.equal(stored.status, 'running')
+          directory = current
+        }, { times: 1 })
+      } else {
+        const run = services.shell.run
+        t.mock.method(services.shell, 'run', async spec => {
+          const result = await run(spec)
+          if (spec.command.includes('first-step')) directory = current
+          return result
+        })
+      }
+      const blocked = (await execute(item)).body
+      assert.match(blocked.error, /工作目录已变化/, when)
+      assert.deepStrictEqual(blocked.steps.map(step => step.ok), when === 'between-steps' ? [true] : [])
+      assert.deepStrictEqual([stored.status, stored.closed, blocked.analysis], ['dismissed', true, undefined])
+      assert.equal(feedback.mock.callCount(), 0)
+    }
     assert.equal(execFileSync('git', ['branch', '--list', 'compat-test'], { cwd: original, encoding: 'utf8' }), '')
     const explicit = await propose({ workdir: original })
     assert.equal(explicit.workdir, original)
+    assert.equal((await manual('mark-copied', explicit)).ok, true)
     assert.equal((await execute(explicit)).body.ok, true)
     const next = await propose({})
     assert.equal(next.workdir, current)
     assert.equal((await execute(next)).body.ok, true)
     for (const cwd of [original, current]) assert.match(execFileSync('git', ['branch', '--list', 'compat-test'], { cwd, encoding: 'utf8' }), /compat-test/)
   } finally { cleanup(original); cleanup(current) }
+})
+
+test('git_repo_state 区分当前分支、无上游分支和本地远程跟踪引用，读取失败仍返回原状态', async t => {
+  const dir = createRepo(), shell = makeShell(dir), registered = new Map()
+  const run = t.mock.method(shell, 'run')
+  const git = (...args) => execFileSync('git', args, { cwd: dir, encoding: 'utf8' }).trim()
+  try {
+    git('remote', 'add', 'team', '../local-__REFS__-only')
+    git('update-ref', 'refs/remotes/team/trunk', 'HEAD')
+    git('symbolic-ref', 'refs/remotes/team/HEAD', 'refs/remotes/team/trunk')
+    git('branch', '--set-upstream-to=team/trunk', 'main')
+    git('branch', 'feature/no-upstream')
+    git('branch', 'ghp_' + 'x'.repeat(30))
+    const services = { shell, tools: { register: tool => registered.set(tool.name, tool) } }
+    plugin.apply({ get: key => services[key] })
+    const read = () => registered.get('git_repo_state').execute({ workdir: dir }, {})
+    const state = await read()
+    assert.equal(run.mock.callCount(), 1)
+    assert.equal(state.branch, 'main')
+    assert.ok(state.remotes.startsWith(git('remote', '-v') + '\n'))
+    assert.match(state.remotes, /^HEAD refs\/heads\/main → refs\/remotes\/team\/trunk$/m)
+    assert.match(state.remotes, /^refs\/heads\/feature\/no-upstream → 无上游$/m)
+    assert.match(state.remotes, /^refs\/remotes\/team\/trunk$/m)
+    assert.match(state.remotes, /REDACTED_GITHUB_TOKEN/)
+    assert.doesNotMatch(state.remotes, /team\/HEAD|ghp_|origin\/main/)
+    shell.run = request => run({ ...request, command: request.command.replace('git for-each-ref ', 'git for-each-ref --invalid-option ') })
+    assert.deepStrictEqual(await read(), { ...state, remotes: git('remote', '-v') })
+  } finally { cleanup(dir) }
+})
+
+test('冷会话切换 worktree 后沿用宿主的实际可写边界，恢复失败时不执行命令', async () => {
+  const original = '/project', checkout = '/checkouts/topic'
+  const session = { header: { cwd: original } }
+  const specs = []
+  let route, directory = original, workspaceRoot = original, restores = 0, released = 0
+  const services = {
+    sessionQuery: { observeSession: async () => ({
+      header: session.header,
+      projections: { values: { workingDirectory: directory, sandboxMode: 'workspace-write' } },
+      [Symbol.dispose]() { released++ },
+    }) },
+    sessionController: { async resolveAgent() {
+      restores++
+      return workspaceRoot ? { agent: { session } } : { error: 'missing' }
+    } },
+    workingDirectory: { get: current => { assert.equal(current, session); return directory } },
+    sandboxPolicy: { resolve: input => input.session === session
+      ? { workspaceRoot, extraWritableRoots: ['/granted'] }
+      : { mode: input.mode } },
+    shell: {
+      resolve: request => { specs.push(request); return request },
+      run: async () => ({ exitCode: 128, stderr: { text: 'not a repository' } }),
+    },
+    connection: { requestRejection: () => undefined },
+    webServer: { register: definition => { route = definition } },
+  }
+  plugin.apply({ get: key => services[key] })
+  const read = async () => (await callHttp(route.handler, { action: 'get-summary', sessionId: 'cold-worktree' })).body
+  await read()
+  assert.equal(restores, 0)
+  assert.equal(specs[0].sandboxPolicy.workspaceRoot, original)
+  directory = checkout
+  for (workspaceRoot of [original, checkout]) {
+    await read()
+    assert.equal(specs.at(-1).workdir, checkout)
+    assert.deepEqual(specs.at(-1).sandboxPolicy, { workspaceRoot, extraWritableRoots: ['/granted'] })
+  }
+  const count = specs.length
+  workspaceRoot = undefined
+  assert.equal((await read()).code, 'SESSION_NOT_FOUND')
+  assert.equal(specs.length, count)
+  assert.equal(restores, 3)
+  assert.equal(released, 4)
 })
 
 test('AI 提交说明接口使用暂存内容、项目背景和会话模型；拒绝无效及过期结果', async () => {
@@ -149,6 +292,45 @@ test('AI 提交说明接口使用暂存内容、项目背景和会话模型；�
   } finally { cleanup(dir) }
 })
 
+test('变更页拒绝旧工作树的暂存和提交，包括检查暂存区时切换目录', async t => {
+  const a = createRepo(), b = createRepo()
+  t.after(() => { cleanup(a); cleanup(b) })
+  let directory = a, route
+  const shell = makeShell(a)
+  const services = {
+    shell, tools: { register() {} }, agents: { get: () => ({ session: {} }) },
+    workingDirectory: { get: () => directory }, connection: { requestRejection: () => undefined },
+    webServer: { register: definition => { route = definition } },
+  }
+  plugin.apply({ get: key => services[key] })
+  const call = async (action, extra) => (await callHttp(route.handler, { action, sessionId: 'changes', operationId: action, ...extra })).body
+  const git = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim()
+  for (const dir of [a, b]) {
+    fs.writeFileSync(path.join(dir, 'a.txt'), 'staged\n')
+    git(dir, 'add', 'a.txt')
+  }
+  const { worktreeId } = (await call('get-summary')).data
+  const target = { expectedWorktreeId: worktreeId, paths: ['a.txt'], message: 'wrong repo' }
+  directory = b
+  for (const action of ['stage-all', 'unstage-all', 'stage-paths', 'unstage-paths', 'commit']) {
+    const result = await call(action, target)
+    assert.equal(result.reason, 'WORKTREE_CHANGED')
+    assert.equal(result.analysis, undefined)
+  }
+  directory = a
+  const run = shell.run
+  t.mock.method(shell, 'run', async spec => {
+    const result = await run(spec)
+    if (spec.command === 'git diff --cached --quiet') directory = b
+    return result
+  })
+  assert.equal((await call('commit', target)).reason, 'WORKTREE_CHANGED')
+  for (const dir of [a, b]) assert.equal(git(dir, 'diff', '--cached', '--name-only'), 'a.txt')
+  const refreshed = (await call('get-summary')).data
+  assert.equal((await call('unstage-all', { expectedWorktreeId: refreshed.worktreeId })).ok, true)
+  assert.equal(git(b, 'diff', '--cached', '--name-only'), '')
+})
+
 test('普通提交保留多行说明与 Shell 特殊字符，拒绝无效说明且只提交暂存内容', async () => {
   const dir = createRepo()
   const git = (...args) => execFileSync('git', args, { cwd: dir, encoding: 'utf8' }).trimEnd()
@@ -188,6 +370,71 @@ test('新版 DSH shell.execute 的结果可用于仓库读取和命令诊断', a
     assert.strictEqual(summary.data.branch, 'main')
     assert.match(await captureFingerprint(shell, dir), /--H--/)
   } finally { cleanup(dir) }
+})
+
+test('新旧 PowerShell 保留参数原文，通过宿主标准输入发送大文件和沙箱策略', async () => {
+  const policy = { workspaceRoot: '/project' }
+  for (const shellInfo of [{ pwshPath: 'pwsh' }, { program: { dialect: 'pwsh' } }]) {
+    const specs = []
+    const shell = {
+      ...shellInfo,
+      resolve: request => request,
+      run: async spec => { specs.push(spec); return { exitCode: 0, stdout: { text: '{"ok":true}' } } },
+    }
+    const proposal = { workdir: '/project', steps: [{ command: `git commit -m "Git's ‘中文’"` }] }
+    assert.equal((await executeProposalSteps(shell, proposal, undefined, policy)).ok, true)
+    assert.equal(specs[0].command, "git 'commit' '-m' 'Git''s ‘‘中文’’'")
+    const repository = new helpers.GitRepositoryService(shell)
+    const content = '测'.repeat(16 * 1024)
+    const result = await repository.conflictAction('save-conflict', '/project', { content }, undefined, policy)
+    assert.equal(result.ok, true)
+    assert.match(specs[1].command, /^& '.+' -$/)
+    assert.ok(specs[1].stdin.length > 48 * 1024)
+    assert.ok(!specs[1].command.includes(content))
+    const message = 'fix: 保留 "hello world"'
+    const quoted = { workdir: '/project', steps: [{ command: `git commit -m '${message}'` }] }
+    assert.equal((await executeProposalSteps(shell, quoted, undefined, policy)).ok, true)
+    assert.equal(specs[2].command, 'git commit -F -')
+    assert.equal(specs[2].stdin, message)
+    for (const spec of specs) assert.strictEqual(spec.sandboxPolicy, policy)
+  }
+})
+
+test('Windows Desktop 等待脚本返回，与 Web 仅在工作区写入模式使用临时文件并完整清理', async t => {
+  const node = process.execPath
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gg-desktop-'))
+  t.after(() => cleanup(dir))
+  const runtime = { ...process, platform: 'win32', execPath: 'DeepSeek Harness.exe', versions: { ...process.versions } }
+  t.mock.getter(globalThis, 'process', () => runtime)
+  const script = String.raw`
+    const assert = require('node:assert/strict');
+    const input = '中文提交\nsecond line\n';
+    assert.equal(execGit(['stripspace'], { input, encoding: 'utf8', maxBuffer: 1024 }), input);
+    assert.equal(execGit(['var', 'GIT_EDITOR'], { encoding: 'utf8', maxBuffer: 128 }).trim(), ':');
+    assert.throws(() => execGit(['rev-parse', '--verify', 'missing'], { maxBuffer: 4096 }),
+      error => error.status === 128 && error.stderr.length > 0);
+    assert.throws(() => execGit(['--version'], { maxBuffer: 1 }),
+      error => error.code === 'ENOBUFS' && Buffer.isBuffer(error.stdout) && error.stdout.length === 1);
+  `
+  const run = (dialect, mode = 'workspace-write') => new helpers.GitRepositoryService({
+    program: { dialect }, resolve: spec => spec, run: async spec => spec,
+  }).run(dir, { script }, undefined, undefined, undefined, { mode })
+  const web = await run('pwsh')
+  assert.equal(web.command, "& 'DeepSeek Harness.exe' -")
+  const plain = await run('pwsh', 'read-only')
+  assert.notEqual(plain.stdin, web.stdin)
+  runtime.versions.electron = '44'
+  const { command, stdin } = await run('pwsh')
+  assert.equal(command, "& 'DeepSeek Harness.exe' - | Out-String -Stream")
+  assert.equal(stdin, web.stdin)
+  execFileSync(node, ['-'], { cwd: dir, input: stdin, env: { ...process.env, TMPDIR: dir, TMP: dir, TEMP: dir } })
+  assert.deepEqual(fs.readdirSync(dir), [])
+  for (const mode of ['read-only', 'danger-full-access']) assert.equal((await run('pwsh', mode)).stdin, plain.stdin)
+  const bash = await run('bash')
+  assert.equal(bash.command, "'DeepSeek Harness.exe' -")
+  assert.equal(bash.stdin, plain.stdin)
+  runtime.platform = 'darwin'
+  assert.deepEqual(await run('pwsh'), { ...web, stdin: plain.stdin })
 })
 
 test('新版 shell.execute 真实执行暂存、取消、提交提议、贮藏及修改提交说明', async () => {
@@ -289,6 +536,26 @@ test('建分支：switch -c 后 branch 校验通过，且仓库指纹发生变�
     assert.deepStrictEqual(checks.map((c) => c.type), ['branch'])
     const failed = await runChecks(shell, dir, checks)
     assert.deepStrictEqual(failed, [], '当前分支应为 feat/x')
+  } finally { cleanup(dir) }
+})
+
+test('远端名前缀重叠时，分支列表返回 Git 配置的实际远端', async () => {
+  const dir = createRepo()
+  const git = (...args) => execFileSync('git', args, { cwd: dir })
+  try {
+    git('branch', 'other')
+    git('update-ref', 'refs/remotes/zeta/team/main', 'HEAD')
+    for (const [branch, remote, target] of [['main', 'zeta/team', 'main'], ['other', 'zeta', 'team/main']]) {
+      git('config', 'remote.' + remote + '.fetch', '+refs/heads/*:refs/remotes/' + remote + '/*')
+      git('config', 'branch.' + branch + '.remote', remote)
+      git('config', 'branch.' + branch + '.merge', 'refs/heads/' + target)
+    }
+    const references = await new helpers.GitRepositoryService(makeShell(dir)).getBranches(dir)
+    assert.equal(references.ok, true, JSON.stringify(references))
+    assert.deepStrictEqual(references.data.branches.map(b => [b.name, b.upstream, b.upstreamRemote]).sort(), [
+      ['main', 'zeta/team/main', 'zeta/team'],
+      ['other', 'zeta/team/main', 'zeta'],
+    ])
   } finally { cleanup(dir) }
 })
 

@@ -33,7 +33,7 @@ export function SideChat({ sessionId, sessions, SessionProvider, renderSlot, col
     setReference(null)
     openSideChat(sessionId).then(async id => {
       if (cancelled) return
-      retained = sessions.retain(id, { source: 'lazygit' })
+      retained = sessions.retain(id, { source: 'lazygit', facets: { conversation: true } })
       await retained!.ready
       if (!cancelled) setReference(retained)
     }).catch(reason => { if (!cancelled) setError(String(reason.message || reason)) })

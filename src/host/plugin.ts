@@ -13,17 +13,23 @@ import { registerLazyGitActions, type WebServerService, type ConnectionService }
 import { SideChatService } from './side-chat'
 import { openStorage } from './storage'
 import { generateCommitMessage } from './commit-message'
+import { isWindowsShellFailure } from '../shared/analysis'
 import type { GitFailureContext } from '../shared/contracts'
 import {
+  matchesProposalWorkdir,
   ProposalService,
   proposalService,
+  STALE_WORKDIR_ERROR,
   type ProposalStorageUnit,
   type ProposalView,
   type StoredProposal,
 } from './proposal-service'
 import {
   GitRepositoryService,
+  isPowerShell,
+  powerShellGitCommand,
   runShell,
+  windowsShellFailure,
   type GitRunResult,
   type ShellService,
 } from './git-repository-service'
@@ -34,6 +40,7 @@ import {
   deriveChecks,
   modernizeCommand,
   parseCommand,
+  quotePowerShellArg,
   quoteShellArg,
   redactAndLimit,
   redactSecrets,
@@ -80,6 +87,10 @@ interface AgentRegistryLike {
 
 interface SessionRegistryLike {
   get(sessionId: string): SessionLike | undefined
+}
+
+interface SessionControllerLike {
+  resolveAgent(sessionId: string): Promise<{ agent?: AgentLike; error?: unknown }>
 }
 
 interface WorkingDirectoryService {
@@ -187,15 +198,15 @@ function sessionWorkdir(exec: ToolExecutionContext | undefined, args: UnknownRec
 
 async function repositoryContextForSession(ctx: HostContext, sandboxPolicy: SandboxPolicyService | null, sessionId: string): Promise<{ workdir: string; policy: unknown } | null> {
   try {
+    const liveContext = (session: SessionLike) => {
+      const workdir = sessionWorkdir({ agent: { session } }, {}, ctx)
+      return workdir ? { workdir, policy: sandboxPolicy?.resolve({ session }) } : null
+    }
     const agents = ctx.get<AgentRegistryLike | null>('agents')
     const agent = agents && agents.get(sessionId)
     const session = agent?.session ?? ctx.get<SessionRegistryLike | null>('sessions')?.get(sessionId)
-    if (session) {
-      const workdir = sessionWorkdir({ agent: { session } }, {}, ctx)
-      if (!workdir) return null
-      return { workdir, policy: sandboxPolicy?.resolve({ session }) }
-    }
-    // Cold sessions need no Agent turn: observe their persisted header and policy.
+    if (session) return liveContext(session)
+    // A cold session normally needs only its persisted directory and mode.
     const query = ctx.get<SessionQueryLike | null>('sessionQuery')
     if (!query) return null
     const observation = await query.observeSession(sessionId)
@@ -203,9 +214,19 @@ async function repositoryContextForSession(ctx: HostContext, sandboxPolicy: Sand
       const workdir = observation.projections?.values.workingDirectory ?? observation.header.cwd
         ?? ctx.get<WorkingDirectoryService | undefined>('workingDirectory')?.defaultDirectory
       if (!workdir || !observation.projections) return null
+      // After a worktree change the host may keep the original writable root or
+      // follow the checkout. Ask it for the actual policy, including live grants.
+      if (workdir !== observation.header.cwd && sandboxPolicy) {
+        const controller = ctx.get<SessionControllerLike | undefined>('sessionController')
+        if (controller?.resolveAgent) {
+          const resolved = await controller.resolveAgent(sessionId)
+          if (resolved.error || !resolved.agent?.session) return null
+          return liveContext(resolved.agent.session)
+        }
+      }
       const mode = observation.projections.values.sandboxMode ?? undefined
       const policy = sandboxPolicy
-        // Changing directory does not expand the session's original sandbox boundary.
+        // Legacy hosts without a controller never gain access from a path alone.
         ? { ...sandboxPolicy.resolve({ mode }), ...(observation.header.cwd ? { workspaceRoot: observation.header.cwd } : {}), sessionId }
         : undefined
       return { workdir, policy }
@@ -254,6 +275,7 @@ async function captureDiagnostics(shell: ShellService | null | undefined, workdi
 
 async function runChecks(shell: ShellService | null | undefined, workdir: string, checks: readonly ExpectedCheck[], policy?: unknown): Promise<string[]> {
   if (!shell) return checks.map((check) => check.label)
+  const quote = isPowerShell(shell) ? quotePowerShellArg : quoteShellArg
   const failed: string[] = []
   for (const c of checks) {
     let pass = false
@@ -268,11 +290,11 @@ async function runChecks(shell: ShellService | null | undefined, workdir: string
         const paths = Array.isArray(c.value) ? c.value : String(c.value).split(/\s+/).filter(Boolean)
         pass = true
         for (const path of paths) {
-          const r = await runGit(shell, workdir, 'git diff --cached --quiet -- ' + quoteShellArg(path), 10000, 4096, undefined, policy)
+          const r = await runGit(shell, workdir, 'git diff --cached --quiet -- ' + quote(path), 10000, 4096, undefined, policy)
           if (r.exitCode !== 1) { pass = false; break }
         }
       } else if (c.type === 'branch-gone') {
-        const r = await runGit(shell, workdir, 'git branch --list ' + quoteShellArg(c.value), 10000, 4096, undefined, policy)
+        const r = await runGit(shell, workdir, 'git branch --list ' + quote(c.value), 10000, 4096, undefined, policy)
         pass = r.exitCode === 0 && (r.stdout?.text ?? '').trim() === ''
       } else if (c.type === 'stash-nonempty') {
         const r = await runGit(shell, workdir, 'git stash list', 10000, 4096, undefined, policy)
@@ -282,10 +304,10 @@ async function runChecks(shell: ShellService | null | undefined, workdir: string
         pass = r.exitCode === 0 && (r.stdout?.text ?? '').trim().length === 0
       } else if (c.type === 'clean') {
         const paths = Array.isArray(c.value) ? c.value : String(c.value).split(/\s+/).filter(Boolean)
-        const r = await runGit(shell, workdir, 'git status --porcelain -- ' + paths.map(quoteShellArg).join(' '), 10000, 4096, undefined, policy)
+        const r = await runGit(shell, workdir, 'git status --porcelain -- ' + paths.map(quote).join(' '), 10000, 4096, undefined, policy)
         pass = r.exitCode === 0 && (r.stdout?.text ?? '').trim() === ''
       } else if (c.type === 'no-ahead') {
-        const r = await runGit(shell, workdir, 'git rev-list --count @{u}..HEAD 2>&1', 10000, 4096, undefined, policy)
+        const r = await runGit(shell, workdir, "git rev-list --count '@{u}..HEAD' 2>&1", 10000, 4096, undefined, policy)
         pass = r.exitCode === 0 && (r.stdout?.text ?? '').trim() === '0'
       }
     } catch (e) { pass = false }
@@ -334,11 +356,13 @@ async function verifyProposal(shell: ShellService | null | undefined, proposal: 
   }
 }
 
-async function executeProposalSteps(shell: ShellService, proposal: StoredProposal, signal?: AbortSignal, policy?: unknown): Promise<{
+async function executeProposalSteps(shell: ShellService, proposal: StoredProposal, signal?: AbortSignal, policy?: unknown, workdirCurrent?: () => Promise<boolean>): Promise<{
   ok: boolean
+  staleWorkdir?: boolean
   stepsResult: Array<{ command: string; ok: boolean; exitCode: number }>
 }> {
   let ok = true
+  const repository = new GitRepositoryService(shell)
   const stepsResult: Array<{ command: string; ok: boolean; exitCode: number }> = []
   for (const step of proposal.steps) {
     const validated = validateCommand(step.command)
@@ -348,7 +372,10 @@ async function executeProposalSteps(shell: ShellService, proposal: StoredProposa
       ok = false
       break
     }
-    const r = await runGit(shell, proposal.workdir, validated.normalized, 120000, 100000, signal, policy)
+    const command = isPowerShell(shell) ? powerShellGitCommand(validated.args) : validated.normalized
+    // Snapshot checks, persisting 'running' and preceding steps can all yield to a directory switch.
+    if (workdirCurrent && !await workdirCurrent()) return { ok: false, staleWorkdir: true, stepsResult }
+    const r = await repository.run(proposal.workdir, command, 120000, 100000, signal, policy)
     const sok = r.exitCode === 0
     const result: StepExecutionResult = {
       ok: sok,
@@ -382,12 +409,29 @@ function executionError(proposal: StoredProposal | null, error: string): Proposa
   }
 }
 
+async function dismissStaleProposal(proposal: StoredProposal, error: string, persist?: () => Promise<void>, steps: ProposalExecutionResult['steps'] = []): Promise<ProposalExecutionResult> {
+  proposal.status = 'dismissed'
+  proposal.closed = true
+  await persist?.()
+  return { ...executionError(proposal, error), steps }
+}
+
+// Match the failed Git process only. Repository diagnostics can contain arbitrary commit messages.
+function failureCode(code: string, command: string, output: string, policy: unknown): string {
+  if (code !== 'GIT_FAILED' || process.platform !== 'win32'
+    || (policy as { mode?: SandboxMode } | undefined)?.mode !== 'workspace-write') return code
+  const parsed = parseCommand(command)
+  if (!parsed.ok || !['fetch', 'pull', 'push'].includes(parsed.subcommand)) return code
+  return windowsShellFailure(output) ?? code
+}
+
 async function executeRegisteredProposal(
   shell: ShellService | null | undefined,
   proposal: StoredProposal | null | undefined,
   signal?: AbortSignal,
   policy?: unknown,
   persistStatus?: () => Promise<void>,
+  workdirCurrent?: () => Promise<boolean>,
 ): Promise<ProposalExecutionResult> {
   if (!proposal) return executionError(null, '找不到该提议（proposalId 无效或已过期）')
   if (proposal.closed === true || proposal.status === 'succeeded' || proposal.status === 'failed' || proposal.status === 'verified' || proposal.status === 'dismissed') {
@@ -399,7 +443,8 @@ async function executeRegisteredProposal(
   proposal.status = 'running'
   proposal.startedAt = Date.now()
   if (typeof persistStatus === 'function') await persistStatus()
-  const { ok, stepsResult } = await executeProposalSteps(shell, proposal, signal, policy)
+  const { ok, stepsResult, staleWorkdir } = await executeProposalSteps(shell, proposal, signal, policy, workdirCurrent)
+  if (staleWorkdir) return dismissStaleProposal(proposal, STALE_WORKDIR_ERROR, persistStatus, stepsResult)
   proposal.status = ok ? 'succeeded' : 'failed'
   proposal.finishedAt = Date.now()
   const last = proposal.steps[proposal.steps.length - 1]
@@ -407,11 +452,12 @@ async function executeRegisteredProposal(
   const lastResult = (failedStep ? failedStep.result : last?.result) as StepExecutionResult | null | undefined
   const diagnostics = ok ? '' : await captureDiagnostics(shell, proposal.workdir, policy)
   const error = ok ? '' : redactSecrets((lastResult && (lastResult.stderr || lastResult.stdout)) || 'git 退出码 ' + (lastResult ? lastResult.exitCode : -1))
+  const command = failedStep?.command || proposal.command
   const failure: GitFailureContext | undefined = ok ? undefined : {
     source: 'proposal',
-    code: lastResult?.timedOut === true ? 'TIMEOUT' : 'GIT_FAILED',
+    code: failureCode(lastResult?.timedOut ? 'TIMEOUT' : 'GIT_FAILED', command, error, policy),
     action: 'execute',
-    command: failedStep?.command || proposal.command,
+    command,
     message: error,
     stdout: redactSecrets(lastResult ? lastResult.stdout : ''),
     stderr: redactSecrets(lastResult ? lastResult.stderr : ''),
@@ -422,7 +468,7 @@ async function executeRegisteredProposal(
     occurredAt: Date.now(),
   }
   proposal.failure = failure
-  const recovery = ok ? null : buildRecovery(proposal, failedStep, diagnostics)
+  const recovery = ok || isWindowsShellFailure(failure) ? null : buildRecovery(proposal, failedStep, diagnostics)
   if (recovery && recovery.command && failure) {
     const corrected = registerRecoveryProposal(proposal, recovery, failure)
     if (corrected) recovery.proposalId = corrected.proposalId
@@ -539,7 +585,7 @@ async function recoverFailedCommand(
   const diagnostics = await captureDiagnostics(activeShell, workdir, policy)
   const failure: GitFailureContext = {
     source: 'workbench',
-    code: errorCode,
+    code: failureCode(errorCode, command, errorOutput, policy),
     action,
     command,
     message,
@@ -551,7 +597,8 @@ async function recoverFailedCommand(
     mayHavePartialChanges: reason !== 'BRANCH_EXISTS',
     occurredAt: Date.now(),
   }
-  const recovery = buildRecoveryForCommand(command, message + '\n' + errorOutput + '\n' + diagnostics, reason)
+  const recovery = isWindowsShellFailure(failure) ? null
+    : buildRecoveryForCommand(command, message + '\n' + errorOutput + '\n' + diagnostics, reason)
   if (!recovery?.command) {
     const failed = registerFailureProposal(sessionId, workdir, command, failure)
     if (failed) {
@@ -737,7 +784,10 @@ const plugin = {
           if (String(args.intent || '').length > 500 || String(args.explanation || '').length > 4000 || String(args.workdir || '').length > 4096) {
             return { ok: false, proposalId: '', intent: '', command: '', steps: [], explanation: '', risk: 'normal', reasons: [], workdir: '', error: '输入过长：intent 最多 500 字符、explanation 最多 4000 字符、workdir 最多 4096 字符' }
           }
-          const sideContext = chats.parentOf(agentSessionId!) ? await repositoryContextForSession(ctx, sandboxPolicy, sessionId) : null
+          const sideContext = agentSessionId !== sessionId ? await repositoryContextForSession(ctx, sandboxPolicy, sessionId) : null
+          if (agentSessionId !== sessionId && !sideContext) {
+            return { ok: false, proposalId: '', intent: '', command: '', steps: [], explanation: '', risk: 'normal', reasons: [], workdir: '', error: '主会话的仓库不可用，请重新打开工作台' }
+          }
           const workdir = sideContext?.workdir ?? sessionWorkdir(exec, args, ctx)
           const proposalSessionWorkdir = sideContext?.workdir ?? sessionWorkdir(exec, {}, ctx)
           const policy = sideContext?.policy ?? sandboxPolicy?.resolve({ session: exec.agent?.session })
@@ -778,6 +828,7 @@ const plugin = {
           }
           const analysisSource = prev?.find((candidate) => !candidate.closed
             && candidate.needsAgentAnalysis === true
+            && matchesProposalWorkdir(candidate, proposalSessionWorkdir)
             && typeof candidate.analysisRequestedAt === 'number'
             && !!candidate.failure)
           proposalService.closeOpen(sessionId)
@@ -854,7 +905,7 @@ const plugin = {
 
       tools.register({
         name: 'git_repo_state',
-        description: '读取当前 git 仓库的只读状态（顶层目录、当前分支、工作区状态、最近提交、stash、远程），用于在提出命令建议前了解仓库现状。只读，不修改任何东西。',
+        description: '只读查看当前仓库的顶层目录、分支、工作区、最近提交和 stash。remotes 包含远程配置，并尽可能列出 HEAD、本地分支及上游、已缓存的远程跟踪引用。不会连接远端。',
         parameters: {
           type: 'object',
           properties: {
@@ -884,10 +935,12 @@ const plugin = {
           await chats.ready
           const parent = chats.parentOf(sessionIdOf(exec) ?? '')
           const context = parent ? await repositoryContextForSession(ctx, sandboxPolicy, parent) : null
+          if (parent && !context) return { ok: false, isRepo: false, workdir: '', topLevel: '', branch: '', status: '', recentCommits: '', stashes: '', remotes: '', error: '主会话的仓库不可用，请重新打开工作台' }
           const workdir = context?.workdir ?? sessionWorkdir(exec, args, ctx)
           const policy = context?.policy ?? sandboxPolicy?.resolve({ session: exec.agent?.session })
           if (!shell) return { ok: false, isRepo: false, workdir: workdir || '', topLevel: '', branch: '', status: '', recentCommits: '', stashes: '', remotes: '', error: 'shell 服务不可用' }
           const command = "echo '__TOP__'; git rev-parse --show-toplevel 2>&1; echo '__BRANCH__'; git branch --show-current 2>&1; echo '__STATUS__'; git status --short --branch 2>&1; echo '__LOG__'; git log --oneline -8 2>&1; echo '__STASH__'; git stash list 2>&1; echo '__REMOTE__'; git remote -v 2>&1"
+            + "; echo '__REFS__'; git for-each-ref --sort=-HEAD --format='%(HEAD)%09%(refname)%09%(upstream)%09%(symref)' refs/heads refs/remotes 2>&1"
           const r = await runGit(shell, workdir, command, 20000, 30000, exec.signal, policy)
           const text = (r.stdout?.text ?? '') + (r.stderr?.text ?? '')
           const keys = ['__TOP__', '__BRANCH__', '__STATUS__', '__LOG__', '__STASH__', '__REMOTE__'] as const
@@ -904,6 +957,14 @@ const plugin = {
           }
           const top = (parts.__TOP__ ?? '').trim()
           const isRepo = /^\/|^[A-Za-z]:[\\/]/.test(top)
+          const [remotes, refs = ''] = (parts.__REMOTE__ ?? '').split(/^__REFS__$/m)
+          const branches = r.exitCode === 0 ? refs.split(/\r?\n/).flatMap((line) => {
+            const [head, ref, upstream, symref] = line.split('\t')
+            if (!ref || symref !== '') return []
+            if (ref.startsWith('refs/remotes/')) return [ref]
+            if (!ref.startsWith('refs/heads/')) return []
+            return [`${head === '*' ? 'HEAD ' : ''}${ref} → ${upstream || '无上游'}`]
+          }) : []
           return {
             ok: true,
             isRepo,
@@ -913,7 +974,7 @@ const plugin = {
             status: redactAndLimit((parts.__STATUS__ ?? '').trim()),
             recentCommits: redactAndLimit((parts.__LOG__ ?? '').trim()),
             stashes: redactAndLimit((parts.__STASH__ ?? '').trim()),
-            remotes: redactAndLimit((parts.__REMOTE__ ?? '').trim()),
+            remotes: redactAndLimit([remotes?.trim(), ...branches].filter(Boolean).join('\n')),
             error: '',
           }
         },
@@ -924,7 +985,7 @@ const plugin = {
       repository,
       proposalStorageReady,
       openChat: (sessionId) => chats.open(sessionId),
-      requestAnalysis: (proposal, persist, retry) => chats.requestAnalysis(proposal, persist, retry),
+      requestAnalysis: (...args) => chats.requestAnalysis(...args),
       cancelAnalysis: (sessionId) => chats.cancel(sessionId),
       chatStatus: (sessionId, since) => chats.status(sessionId, since),
       generateCommitMessage: (sessionId, context) => generateCommitMessage(ctx, repository, sessionId, context.workdir, context.policy),
@@ -938,21 +999,19 @@ const plugin = {
       runChecks,
       verifyProposal,
       executeProposal: async (activeShell, proposal, policy, persist) => {
-        let sendFeedback = false
+        let workdirMatches = false
+        const checkWorkdir = async () => {
+          const context = await repositoryContextForSession(ctx, sandboxPolicy, proposal.sessionId)
+          workdirMatches = matchesProposalWorkdir(proposal, context?.workdir)
+          return workdirMatches
+        }
         const result = await repository.serializeProposal(proposal.workdir, async () => {
           if (proposal.closed || proposal.status !== 'pending') return executeRegisteredProposal(activeShell, proposal, undefined, policy, persist)
-          sendFeedback = true
-          const context = await repositoryContextForSession(ctx, sandboxPolicy, proposal.sessionId)
-          const directoryChanged = !context || context.workdir !== (proposal.sessionWorkdir ?? proposal.workdir)
-          if (directoryChanged || (typeof proposal.repositorySnapshot === 'string' && proposal.repositorySnapshot !== await repository.proposalSnapshot(proposal.workdir, policy))) {
-            proposal.status = 'dismissed'
-            proposal.closed = true
-            await persist()
-            return executionError(proposal, directoryChanged
-              ? '会话工作目录已变化，此建议已失效；请重新生成建议'
-              : '仓库已变化，此建议已失效；请让 Git 助手重新分析并生成建议')
+          if (!await checkWorkdir()) return dismissStaleProposal(proposal, STALE_WORKDIR_ERROR, persist)
+          if (typeof proposal.repositorySnapshot === 'string' && proposal.repositorySnapshot !== await repository.proposalSnapshot(proposal.workdir, policy)) {
+            return dismissStaleProposal(proposal, '仓库已变化，此建议已失效；请让 Git 助手重新分析并生成建议', persist)
           }
-          const execution = await executeRegisteredProposal(activeShell, proposal, undefined, policy, persist)
+          const execution = await executeRegisteredProposal(activeShell, proposal, undefined, policy, persist, checkWorkdir)
           const recovery = execution.recovery?.proposalId && findProposal(proposal.sessionId, execution.recovery.proposalId)
           if (proposal.chatSessionId && recovery) {
             recovery.chatSessionId = proposal.chatSessionId
@@ -961,8 +1020,8 @@ const plugin = {
           }
           return execution
         }, policy)
-        if (sendFeedback && proposal.chatSessionId) {
-          try { await chats.feedback(proposal.sessionId, proposal.proposalId, result) }
+        if (workdirMatches && proposal.chatSessionId) {
+          try { await chats.feedback(proposal.sessionId, proposal.proposalId, result, checkWorkdir) }
           catch (error) { result.feedbackError = '执行结果未送达 Git 助手：' + errorMessage(error) }
         }
         return result

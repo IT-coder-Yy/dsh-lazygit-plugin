@@ -5,6 +5,7 @@ import { GitMergeTab } from './merge-tab'
 import { GitCommitActions } from './commit-actions'
 import { openSideChat, sideChatSessions } from './side-chat'
 import { rpc } from './rpc'
+import { isWindowsShellFailure } from '../shared/analysis'
 import { WORKBENCH_FONT_PATH } from '../shared/contracts'
 import { parseConflictBlocks, chooseConflictBlock, conflictLineRanges } from './conflict-model'
 /**
@@ -71,6 +72,15 @@ import type {
 } from '../shared/contracts'
 
 type TimerFn = (callback: () => void, delayMs: number) => Dispose | void
+
+const browserInterval: TimerFn = (callback, delay) => {
+  const id = window.setInterval(callback, delay)
+  return () => window.clearInterval(id)
+}
+const browserTimeout: TimerFn = (callback, delay) => {
+  const id = window.setTimeout(callback, delay)
+  return () => window.clearTimeout(id)
+}
 
 interface GitWorkbenchActionProps {
   sessionId?: unknown
@@ -749,6 +759,7 @@ interface SyncTabProps extends RepositoryTabProps {}
 
       React.useEffect(() => {
         const refresh = () => {
+          if (stateRequestRef.current.controller) return
           const request = beginTrackedRequest(stateRequestRef)
           rpc({ action: 'state', sessionId }, request.signal)
             .then((res) => {
@@ -762,6 +773,9 @@ interface SyncTabProps extends RepositoryTabProps {}
             })
             .catch((error) => {
               if (isTrackedRequestCurrent(stateRequestRef, request) && !isAbortError(error)) setPending(false)
+            })
+            .finally(() => {
+              if (isTrackedRequestCurrent(stateRequestRef, request)) stateRequestRef.current.controller = null
             })
         }
         refresh()
@@ -864,7 +878,7 @@ interface SyncTabProps extends RepositoryTabProps {}
         }, 1200)
       }
       React.useEffect(() => clearResetTimer, [])
-      return { state, begin, finish }
+      return { state, begin, finish, reset: () => { clearResetTimer(); setState('idle') } }
     }
 
     function operationId(prefix: string): string {
@@ -948,8 +962,7 @@ interface SyncTabProps extends RepositoryTabProps {}
       const [collapsedFolders, setCollapsedFolders] = React.useState({})
       const [reviewMode, setReviewMode] = React.useState('review')
       const refreshFeedback = useManualRefreshFeedback()
-      const selectedRef = React.useRef(null as { path: string; staged: boolean } | null)
-      const manualRefreshRef = React.useRef(false)
+      const selectedRef = React.useRef(null as { path: string; staged: boolean; worktreeId?: string } | null)
       const summaryRequestRef = React.useRef({ controller: null, sequence: 0 } as RequestSlot)
       const diffRequestRef = React.useRef({ controller: null, sequence: 0 } as RequestSlot)
       const generationRequestRef = React.useRef({ controller: null, sequence: 0 } as RequestSlot)
@@ -1009,7 +1022,7 @@ interface SyncTabProps extends RepositoryTabProps {}
       const refreshSelection = (nextSummary: RepositorySummary, refreshDiff = false): Promise<boolean> => {
         const selection = selectedRef.current
         if (!selection) return Promise.resolve(true)
-        const file = nextSummary.files.find((entry) => entry.path === selection.path)
+        const file = selection.worktreeId === nextSummary.worktreeId && nextSummary.files.find((entry) => entry.path === selection.path)
         if (!file) {
           cancelTrackedRequest(diffRequestRef)
           selectedRef.current = null
@@ -1020,7 +1033,7 @@ interface SyncTabProps extends RepositoryTabProps {}
         const staged = !/^(?:DD|AU|UD|UA|DU|AA|UU)$/.test(file.indexStatus + file.workTreeStatus)
           && !!file.indexStatus && file.indexStatus !== ' ' && file.indexStatus !== '?'
         const unstaged = (!!file.workTreeStatus && file.workTreeStatus !== ' ') || file.indexStatus === '?'
-        const next = { path: selection.path, staged: selection.staged ? staged : !unstaged }
+        const next = { ...selection, staged: selection.staged ? staged : !unstaged }
         if (next.staged === selection.staged && !refreshDiff) return Promise.resolve(true)
         selectedRef.current = next
         setSelected(next)
@@ -1028,9 +1041,9 @@ interface SyncTabProps extends RepositoryTabProps {}
       }
 
       const load = (manual = false): Promise<boolean> => {
-        if (!manual && manualRefreshRef.current) return Promise.resolve(false)
+        // A slow Git status must finish before the next automatic poll can replace it.
+        if (!manual && summaryRequestRef.current.controller) return Promise.resolve(false)
         if (manual) {
-          manualRefreshRef.current = true
           setMutationError(null)
           refreshFeedback.begin()
         }
@@ -1057,8 +1070,8 @@ interface SyncTabProps extends RepositoryTabProps {}
           })
         return summaryLoad.then((succeeded) => {
           const current = isTrackedRequestCurrent(summaryRequestRef, request)
+          if (current) summaryRequestRef.current.controller = null
           if (manual && current) refreshFeedback.finish(succeeded)
-          if (manual) manualRefreshRef.current = false
           return current && succeeded
         })
       }
@@ -1085,16 +1098,21 @@ interface SyncTabProps extends RepositoryTabProps {}
       }, [])
 
       const runMutation = (action: RepositoryMutationAction, payload: AnyRecord = {}) => {
+        if (!summary) return Promise.resolve(false)
         const description = mutationCommand(action, payload)
         const completeCommand = description ? onCommand(description.label, description.command) : null
         setBusy(true)
         setMutationError(null)
         setMessage('')
         setDiagnostics('')
-        return rpcRepositoryMutation(action, sessionId, payload)
+        return rpcRepositoryMutation(action, sessionId, { ...payload, expectedWorktreeId: summary.worktreeId })
           .then((response) => {
             if (!response || response.ok !== true) {
               if (completeCommand) completeCommand(false)
+              if (response?.reason === 'WORKTREE_CHANGED') {
+                setSummary(null)
+                void load(true)
+              }
               setMutationError({ message: actionError(response), diagnostics: actionDiagnostics(response) })
               onFailure(response as AnyRecord)
               return false
@@ -1115,7 +1133,7 @@ interface SyncTabProps extends RepositoryTabProps {}
       const selectFile = (file: RepositoryFile, staged: boolean) => {
         const path = String(file.path || '')
         if (!path) return
-        const selection = { path, staged }
+        const selection = { path, staged, worktreeId: summary?.worktreeId }
         selectedRef.current = selection
         setSelected(selection)
         void loadDiff(selection)
@@ -1732,6 +1750,9 @@ interface SyncTabProps extends RepositoryTabProps {}
       const [state, setState] = React.useState(null as SyncState | null)
       const [targets, setTargets] = React.useState([] as string[])
       const [remote, setRemote] = React.useState('')
+      const [remoteReady, setRemoteReady] = React.useState(false)
+      const manualRemote = React.useRef(null as null | { sessionId: string; topLevel: string; branch: string; remote: string })
+      const sessionVersion = React.useRef(0)
       const [rebaseTarget, setRebaseTarget] = React.useState('')
       const [riskAccepted, setRiskAccepted] = React.useState(false)
       const [busy, setBusy] = React.useState(false)
@@ -1742,6 +1763,7 @@ interface SyncTabProps extends RepositoryTabProps {}
 
       const load = (manual = false): Promise<boolean> => {
         if (manual) refreshFeedback.begin()
+        setRemoteReady(false)
         const request = beginTrackedRequest(stateRequestRef)
         return Promise.all([
           rpc({ action: 'get-sync-state', sessionId }, request.signal),
@@ -1755,9 +1777,23 @@ interface SyncTabProps extends RepositoryTabProps {}
           }
           const nextState = syncResponse.data
           setState(nextState)
-          setRemote((current: string) => nextState.remotes.includes(current)
-            ? current
-            : nextState.upstream.split('/')[0] || nextState.remotes[0] || '')
+          const { branch, topLevel, remotes, upstream } = nextState
+          const selected = manualRemote.current
+          if (selected?.sessionId === sessionId && selected.topLevel === topLevel
+            && selected.branch === branch && remotes.includes(selected.remote)) {
+            setRemote(selected.remote)
+          } else {
+            manualRemote.current = null
+            const refs = referenceResponse?.ok ? referenceResponse.data : undefined
+            let target = refs?.branches.find(b => b.current && b.name === branch)?.upstreamRemote
+            // Older responses omit the remote name. Only infer it from a remote-tracking ref.
+            if (target === undefined) {
+              const tracked = refs?.remotes.find(ref => ref.name === upstream || 'remotes/' + ref.name === upstream)
+              target = tracked && remotes.find(name => tracked.name.startsWith(name + '/'))
+            }
+            setRemote(target && remotes.includes(target) ? target : remotes[0] || '')
+          }
+          setRemoteReady(true)
           if (referenceResponse && referenceResponse.ok === true) {
             const nextTargets = [
               ...referenceResponse.data.branches.map((entry: BranchSummary) => String(entry.name || '')),
@@ -1783,11 +1819,28 @@ interface SyncTabProps extends RepositoryTabProps {}
       }
 
       React.useEffect(() => {
+        manualRemote.current = null
+        setState(null)
+        setRemote('')
+        setTargets([])
+        setRebaseTarget('')
+        setRiskAccepted(false)
+        setBusy(false)
+        setMessage('')
+        setDiagnostics('')
+        refreshFeedback.reset()
+        return () => { sessionVersion.current++ }
+      }, [sessionId])
+
+      React.useEffect(() => {
         void load()
         return () => cancelTrackedRequest(stateRequestRef)
       }, [sessionId, revision])
 
       const run = (action: 'fetch' | 'pull' | 'push' | 'rebase' | 'rebase-continue' | 'rebase-abort', payload: AnyRecord = {}) => {
+        // Let Git finish, but do not apply its result to another session (even A → B → A).
+        const version = sessionVersion.current
+        const isCurrent = () => version === sessionVersion.current
         const description = mutationCommand(action, payload)
         const completeCommand = description ? onCommand(description.label, description.command) : null
         setBusy(true)
@@ -1796,19 +1849,18 @@ interface SyncTabProps extends RepositoryTabProps {}
         const request = { action, sessionId, operationId: operationId(action), ...payload } as LazyGitRequest<LazyGitAction>
         return (rpc(request) as Promise<AnyRecord>)
           .then(async (response) => {
+            completeCommand?.(response?.ok === true)
+            if (!isCurrent()) return false
             if (!response || response.ok !== true) {
-              if (completeCommand) completeCommand(false)
               setMessage(actionError(response))
               setDiagnostics(actionDiagnostics(response))
-              try {
-                const conflicts = await rpc({ action: 'get-conflicts', sessionId })
-                if (conflicts.ok && conflicts.data.files.length) { props.onConflicts(); onChanged(); return false }
-              } catch { /* Keep the original Git failure visible if the refresh fails. */ }
+              const conflicts = await rpc({ action: 'get-conflicts', sessionId }).catch(() => null)
+              if (!isCurrent()) return false
+              if (conflicts?.ok && conflicts.data.files.length) { props.onConflicts(); onChanged(); return false }
               onFailure(response)
               void load()
               return false
             }
-            if (completeCommand) completeCommand(true)
             setState(response.data as SyncState)
             setRiskAccepted(false)
             onChanged()
@@ -1817,14 +1869,16 @@ interface SyncTabProps extends RepositoryTabProps {}
           })
           .catch((error) => {
             if (completeCommand) completeCommand(false)
+            if (!isCurrent()) return false
             setMessage(errorText(error))
             setDiagnostics('')
             return false
           })
-          .then((succeeded) => { setBusy(false); return succeeded })
+          .finally(() => { if (isCurrent()) setBusy(false) })
       }
 
       const hasRemote = !!(state && state.remotes.length)
+      const canUseRemote = !busy && remoteReady && !!remote
       const canUseHistory = !!state && !state.rebaseInProgress && state.conflictCount === 0
       const pushPayload = state && !state.upstream
         ? { remote, branch: state.branch, setUpstream: true }
@@ -1865,11 +1919,15 @@ interface SyncTabProps extends RepositoryTabProps {}
             React.createElement('label', { className: 'gg-field', htmlFor: 'gg-sync-remote' },
               React.createElement('span', { className: 'gg-field-label' }, t('远程仓库')),
               React.createElement('select', {
-                id: 'gg-sync-remote', className: 'gg-input', value: remote, disabled: busy || !hasRemote,
-                onChange: (event: AnyRecord) => setRemote(String(event.target.value || '')),
+                id: 'gg-sync-remote', className: 'gg-input', value: remote, disabled: !canUseRemote,
+                onChange: (event: AnyRecord) => {
+                  const value = String(event.target.value || '')
+                  if (state) manualRemote.current = { sessionId, topLevel: state.topLevel, branch: state.branch, remote: value }
+                  setRemote(value)
+                },
               }, state ? state.remotes.map((entry: string) => React.createElement('option', { value: entry, key: entry }, entry)) : null),
             ),
-            React.createElement('button', { className: 'gg-btn', type: 'button', disabled: busy || !remote, onClick: () => { void run('fetch', { remote }) } }, 'Fetch'),
+            React.createElement('button', { className: 'gg-btn', type: 'button', disabled: !canUseRemote, onClick: () => { void run('fetch', { remote }) } }, 'Fetch'),
           ),
           React.createElement('div', { className: 'gg-actions' },
             React.createElement('button', {
@@ -1880,7 +1938,7 @@ interface SyncTabProps extends RepositoryTabProps {}
             }, t('Pull（仅快进）')),
             React.createElement('button', {
               className: 'gg-btn primary', type: 'button',
-              disabled: busy || !state?.branch || !canUseHistory || (!state?.upstream && !remote),
+              disabled: busy || !state?.branch || !canUseHistory || (!state?.upstream && !canUseRemote),
               title: state && !state.upstream ? t('首次推送会建立上游跟踪') : t('推送当前分支到已配置上游'),
               onClick: () => { void run('push', pushPayload) },
             }, state?.upstream ? 'Push' : t('Push 并设置上游')),
@@ -1934,7 +1992,7 @@ interface SyncTabProps extends RepositoryTabProps {}
       const language = useLanguage()
       const [tab, setTab] = React.useState('changes')
       const [chatExpanded, setChatExpanded] = React.useState(false)
-      const [chat, setChat] = React.useState({ running: false, reply: '', error: '' })
+      const [chatStatus, setChat] = React.useState({ running: false, reply: '', error: '' })
       const [conflictDirty, setConflictDirty] = React.useState(false)
       const conflictDirtyRef = React.useRef(false)
       conflictDirtyRef.current = conflictDirty
@@ -1944,6 +2002,7 @@ interface SyncTabProps extends RepositoryTabProps {}
         proposalId: string
         failure: GitFailureContext
         status: 'ready' | 'requesting' | 'waiting' | 'finished' | 'error'
+        retry?: boolean
         error: string
       })
       const commandSeqRef = React.useRef(0)
@@ -1984,7 +2043,7 @@ interface SyncTabProps extends RepositoryTabProps {}
       const requestAnalysis = (retry = false) => {
         const current = pendingAnalysis
         if (!current) return
-        setPendingAnalysis({ ...current, status: 'requesting', error: '' })
+        setPendingAnalysis({ ...current, status: 'requesting', retry, error: '' })
         rpc({ action: 'request-analysis', sessionId: props.sessionId, proposalId: current.proposalId, retry })
           .then((response) => {
             if (!response?.ok) throw new Error(response?.error || '无法启动分析')
@@ -2017,18 +2076,19 @@ interface SyncTabProps extends RepositoryTabProps {}
       }
       React.useEffect(() => {
         setCommandLogs([])
-        commandSeqRef.current = 0
         setPendingAnalysis(null)
         setChatExpanded(false)
         setChat({ running: false, reply: '', error: '' })
         observedProposalIdRef.current = null
         observedFailureRef.current = null
       }, [props.sessionId])
+      const shellFailure = isWindowsShellFailure(pendingAnalysis?.failure)
       React.useEffect(() => {
-        if (pendingAnalysis?.status === 'ready') requestAnalysis()
-      }, [pendingAnalysis?.proposalId, pendingAnalysis?.status])
+        if (pendingAnalysis?.status === 'ready' && !shellFailure) requestAnalysis()
+      }, [pendingAnalysis?.proposalId, pendingAnalysis?.status, shellFailure])
       React.useEffect(() => {
         const check = () => {
+          if (proposalStateRequestRef.current.controller) return
           const request = beginTrackedRequest(proposalStateRequestRef)
           rpc({ action: 'state', sessionId: props.sessionId }, request.signal)
             .then((response) => {
@@ -2059,7 +2119,14 @@ interface SyncTabProps extends RepositoryTabProps {}
                 })
               } else setPendingAnalysis(null)
             })
-            .catch((error) => { if (!isAbortError(error)) setChat((active: AnyRecord) => ({ ...active, error: '读取分析状态失败：' + errorText(error) })) })
+            .catch((error) => {
+              if (isTrackedRequestCurrent(proposalStateRequestRef, request) && !isAbortError(error)) {
+                setChat((active: AnyRecord) => ({ ...active, error: '读取分析状态失败：' + errorText(error) }))
+              }
+            })
+            .finally(() => {
+              if (isTrackedRequestCurrent(proposalStateRequestRef, request)) proposalStateRequestRef.current.controller = null
+            })
         }
         check()
         if (props.intervalFn) {
@@ -2077,7 +2144,7 @@ interface SyncTabProps extends RepositoryTabProps {}
       }, [props.intervalFn, props.sessionId])
       React.useEffect(() => () => {
         for (const dispose of delayedOpenDisposers.current.splice(0)) dispose()
-      }, [])
+      }, [props.sessionId])
       React.useEffect(() => {
         const element = commandLogBodyRef.current as HTMLElement | null
         if (element) element.scrollTop = element.scrollHeight
@@ -2109,7 +2176,7 @@ interface SyncTabProps extends RepositoryTabProps {}
         })
       }
       const content = tab === 'changes'
-        ? React.createElement(GitChangesTab, { sessionId: props.sessionId, intervalFn: props.intervalFn, revision, onChanged: refresh, onCommand: reportCommand, onFailure: handleFailure, onConflicts: () => setTab('conflicts') })
+        ? React.createElement(GitChangesTab, { key: props.sessionId, sessionId: props.sessionId, intervalFn: props.intervalFn, revision, onChanged: refresh, onCommand: reportCommand, onFailure: handleFailure, onConflicts: () => setTab('conflicts') })
         : tab === 'conflicts'
           ? React.createElement(GitConflictsTab, { key: props.sessionId, sessionId: props.sessionId, revision, rpc, onChanged: refresh, onDirty: setConflictDirty, onCommand: reportCommand })
         : tab === 'branches'
@@ -2123,16 +2190,25 @@ interface SyncTabProps extends RepositoryTabProps {}
               : tab === 'sync'
                 ? React.createElement(GitSyncTab, { sessionId: props.sessionId, intervalFn: props.intervalFn, revision, onChanged: refresh, onCommand: reportCommand, onFailure: handleFailure, onConflicts: () => setTab('conflicts') })
                 : React.createElement(GitDock, { sessionId: props.sessionId, intervalFn: props.intervalFn, timeoutFn: props.timeoutFn, onFailure: handleFailure, onCommand: reportCommand })
-      const analyzing = chat.running || pendingAnalysis?.status === 'requesting' || pendingAnalysis?.status === 'waiting'
+      const shellHint = shellFailure && pendingAnalysis?.status === 'ready'
+        ? pendingAnalysis.failure.code === 'WINDOWS_SIGNAL_PIPE' ? t('Windows 沙箱阻止了 Git 的 sh.exe 创建信号管道。') : t('Windows 沙箱阻止了 Git 的 sh.exe 初始化 MSYS 运行环境。')
+        : ''
+      const chat = shellFailure && pendingAnalysis?.status !== 'finished' ? { running: false, reply: '', error: '' } : chatStatus
+      const analyzing = pendingAnalysis ? pendingAnalysis.status === 'requesting' || pendingAnalysis.status === 'waiting' : chat.running
+      const retryBusy = !!pendingAnalysis && !analyzing && chatStatus.running
+      const canCancel = analyzing && !(pendingAnalysis?.retry && pendingAnalysis.status === 'requesting')
       const analysisBanner = tab === 'proposal' && (pendingAnalysis || chat.running || chat.reply || chat.error) ? React.createElement('div', { className: 'gg-analysis', role: 'status' },
-        React.createElement('strong', null, analyzing ? t('正在分析 Git 问题…') : (pendingAnalysis?.status === 'error' || chat.error) ? t('自动分析失败') : chat.reply ? t('助手回复 · 可展开聊天继续讨论') : t('分析已停止或未完成')),
+        React.createElement('strong', null, shellHint ||
+          (analyzing ? t('正在分析 Git 问题…') : (pendingAnalysis?.status === 'error' || chat.error) ? t('自动分析失败') : chat.reply ? t('助手回复 · 可展开聊天继续讨论') : t('分析已停止或未完成'))),
+        shellHint ? React.createElement('div', null, t('如果远端是本地目录，可以改用已配置的 HTTP 远端，或先核对仓库状态，再在系统终端同步。')) : null,
         pendingAnalysis ? renderFailureDetails(pendingAnalysis.failure) : null,
         chat.reply && !chatExpanded ? React.createElement('div', { style: { whiteSpace: 'pre-wrap' } }, chat.reply) : null,
         (pendingAnalysis?.error || chat.error) ? React.createElement('div', { role: 'alert', className: 'gg-workbench-error' }, messageText(pendingAnalysis?.error || chat.error)) : null,
+        retryBusy && !pendingAnalysis?.error ? React.createElement('div', { className: 'gg-idletext' }, t('Git 助手正忙，请稍后重新分析。')) : null,
         analyzing ? React.createElement('div', { className: 'gg-idletext' }, t('助手正在读取信息并分析；修改命令仍需你点击确认执行。')) : null,
         React.createElement('div', { className: 'gg-actions' },
-          analyzing ? React.createElement('button', { className: 'gg-btn', onClick: cancelAnalysis }, t('取消分析')) : null,
-          !analyzing && pendingAnalysis ? React.createElement('button', { className: 'gg-btn', onClick: () => requestAnalysis(true) }, t('重新分析')) : null,
+          canCancel ? React.createElement('button', { className: 'gg-btn', onClick: cancelAnalysis }, t('取消分析')) : null,
+          !analyzing && pendingAnalysis ? React.createElement('button', { className: 'gg-btn', disabled: retryBusy, onClick: () => requestAnalysis(true) }, t('重新分析')) : null,
           React.createElement('button', { className: 'gg-btn', onClick: () => setChatExpanded(true) }, t('展开聊天 / 补充信息')),
         ),
       ) : null
@@ -2189,8 +2265,8 @@ interface SyncTabProps extends RepositoryTabProps {}
       const [partialInfo, setPartialInfo] = React.useState(null)
       const [verifyMsg, setVerifyMsg] = React.useState(null)
       const [collapsed, setCollapsed] = React.useState(false)
-      const currentProposalId = React.useRef(null)
-      const scheduledCloses = React.useRef(new Set())
+      const currentProposal = React.useRef(null as { id: string; closing?: boolean } | null)
+      const stateRequestRef = React.useRef({ controller: null, sequence: 0 } as RequestSlot)
       const closeDisposers = React.useRef([])
       const recoveryRefreshDisposers = React.useRef([])
       const deferredRecoveryUntil = React.useRef(0)
@@ -2205,36 +2281,37 @@ interface SyncTabProps extends RepositoryTabProps {}
       }
 
       const doDismiss = (pid: string) => {
+        const active = currentProposal.current
+        if (active?.id !== pid) return
+        const reload = () => { if (active === currentProposal.current) refresh() }
         rpc({ action: 'dismiss', sessionId: String(sessionId), proposalId: pid })
-          .then(refresh)
-          .catch(refresh)
+          .then(reload, reload)
       }
       const scheduleClose = (pid: string) => {
-        if (scheduledCloses.current.has(pid)) return
-        scheduledCloses.current.add(pid)
-        if (timeoutFn) {
-          let dispose: Dispose | void
-          const close = () => {
-            scheduledCloses.current.delete(pid)
-            closeDisposers.current = closeDisposers.current.filter((item: Dispose) => item !== dispose)
-            doDismiss(pid)
-          }
-          dispose = timeoutFn(close, 4000)
-          if (typeof dispose === 'function') closeDisposers.current.push(dispose)
-        } else {
-          scheduledCloses.current.delete(pid)
+        const active = currentProposal.current
+        if (!active || active.closing) return
+        if (!timeoutFn) return doDismiss(pid)
+        active.closing = true
+        let dispose: Dispose | void
+        const close = () => {
+          closeDisposers.current = closeDisposers.current.filter((item: Dispose) => item !== dispose)
+          if (active !== currentProposal.current) return
+          active.closing = false
           doDismiss(pid)
         }
+        dispose = timeoutFn(close, 4000)
+        if (typeof dispose === 'function') closeDisposers.current.push(dispose)
       }
 
       const refresh = () => {
-        rpc({ action: 'state', sessionId: String(sessionId) })
+        const request = beginTrackedRequest(stateRequestRef)
+        rpc({ action: 'state', sessionId: String(sessionId) }, request.signal)
           .then((res) => {
-            if (res && res.ok === true) {
-              const nextId = res.proposal && res.proposal.proposalId ? res.proposal.proposalId : null
-              if (nextId !== currentProposalId.current && Date.now() < deferredRecoveryUntil.current) return
-              if (nextId !== currentProposalId.current) {
-                currentProposalId.current = nextId
+            if (isTrackedRequestCurrent(stateRequestRef, request) && res?.ok === true) {
+              const nextId = res.proposal?.proposalId
+              if (nextId !== currentProposal.current?.id) {
+                if (Date.now() < deferredRecoveryUntil.current) return
+                currentProposal.current = nextId ? { id: nextId } : null
                 resetProposalState()
               }
               setView(res.proposal)
@@ -2259,27 +2336,32 @@ interface SyncTabProps extends RepositoryTabProps {}
               }
             }
           })
-          .catch((err) => { console.log('lazygit state 调用失败', errorText(err)) })
+          .catch((err) => {
+            if (isTrackedRequestCurrent(stateRequestRef, request) && !isAbortError(err)) console.log('lazygit state 调用失败', errorText(err))
+          })
+          .finally(() => {
+            if (isTrackedRequestCurrent(stateRequestRef, request)) stateRequestRef.current.controller = null
+          })
       }
 
       React.useEffect(() => {
-        currentProposalId.current = null
+        setView(null)
         resetProposalState()
         refresh()
-        if (!intervalFn) return undefined
-        const disp = intervalFn(refresh, 1200)
-        return () => { try { if (typeof disp === 'function') disp() } catch (e) { /* ignore */ } }
-        // eslint-disable-next-line react-hooks/exhaustive-deps
+        let disposed = false
+        const stop = intervalFn?.(() => {
+          if (!disposed && !stateRequestRef.current.controller) refresh()
+        }, 1200)
+        return () => {
+          disposed = true
+          cancelTrackedRequest(stateRequestRef)
+          currentProposal.current = null
+          deferredRecoveryUntil.current = 0
+          for (const dispose of [stop, ...closeDisposers.current.splice(0), ...recoveryRefreshDisposers.current.splice(0)]) {
+            try { dispose?.() } catch (e) { /* ignore */ }
+          }
+        }
       }, [sessionId, intervalFn])
-
-      React.useEffect(() => () => {
-        for (const dispose of closeDisposers.current.splice(0)) {
-          try { dispose() } catch (e) { /* ignore */ }
-        }
-        for (const dispose of recoveryRefreshDisposers.current.splice(0)) {
-          try { dispose() } catch (e) { /* ignore */ }
-        }
-      }, [])
 
       if (!view) {
         return React.createElement('div', { className: 'gg-dock' },
@@ -2291,6 +2373,8 @@ interface SyncTabProps extends RepositoryTabProps {}
       }
 
       const proposal: ProposalView = view
+      const active = currentProposal.current
+      const isCurrent = () => active && active === currentProposal.current
       const steps = proposal.steps && proposal.steps.length ? proposal.steps : [{ command: proposal.command, result: null }]
       const isHard = proposal.risk === 'hard'
       const isCopied = proposal.copied === true
@@ -2305,13 +2389,14 @@ interface SyncTabProps extends RepositoryTabProps {}
         : isCopied ? t('待验证') : t('待确认')
 
       const onRun = () => {
-        if (!canRun) return
+        if (!canRun || !isCurrent()) return
         setBusy(true)
         setOutcome(null)
         const finish = props.onCommand?.('执行建议', steps.map(step => step.command).join(' && '))
         rpc({ action: 'execute', sessionId: String(sessionId), proposalId: proposal.proposalId, confirm: understood })
           .then((res) => {
             finish?.(res?.ok === true)
+            if (!isCurrent()) return
             setOutcome(res || { ok: false, error: '无返回' })
             if (res?.feedbackError) setVerifyMsg(res.feedbackError)
             if (res && res.ok === true) scheduleClose(proposal.proposalId)
@@ -2321,6 +2406,7 @@ interface SyncTabProps extends RepositoryTabProps {}
                 deferredRecoveryUntil.current = Date.now() + 1000
                 let dispose: Dispose = () => {}
                 const showRecovery = () => {
+                  if (!isCurrent()) return
                   deferredRecoveryUntil.current = 0
                   recoveryRefreshDisposers.current = recoveryRefreshDisposers.current.filter((item: Dispose) => item !== dispose)
                   refresh()
@@ -2336,39 +2422,50 @@ interface SyncTabProps extends RepositoryTabProps {}
               }
             }
           })
-          .catch((err) => { finish?.(false); setOutcome({ ok: false, error: errorText(err) }) })
-          .then(() => setBusy(false))
+          .catch((err) => {
+            finish?.(false)
+            if (isCurrent()) setOutcome({ ok: false, error: errorText(err) })
+          })
+          .finally(() => { if (isCurrent()) setBusy(false) })
       }
-      const onCopy = () => {
+      const onCopy = async () => {
+        if (!canCopy || !isCurrent()) return
         try {
           const nav = typeof navigator !== 'undefined' ? navigator : null
           if (nav && nav.clipboard && typeof nav.clipboard.writeText === 'function') {
+            // The user can switch worktrees before the next poll reaches the dock.
+            const state = await rpc({ action: 'state', sessionId: String(sessionId) })
+            if (!isCurrent()) return
+            if (!state.ok) return setVerifyMsg(state.error)
+            const latest = state.proposal
+            if (latest?.proposalId !== proposal.proposalId || latest.copied || (latest.status && latest.status !== 'pending')) return refresh()
             const text = steps.map((s: AnyRecord) => s.command).join(' && \\\n')
-            nav.clipboard.writeText(text)
-              .then(() => rpc({ action: 'mark-copied', sessionId: String(sessionId), proposalId: proposal.proposalId, confirm: understood }))
-              .then((res) => {
-                if (!res || res.ok !== true) setVerifyMsg((res && res.error) || '无法记录复制状态')
-                refresh()
-              })
-              .catch((err) => setVerifyMsg('复制失败：' + errorText(err)))
+            await nav.clipboard.writeText(text)
+            if (!isCurrent()) return
+            const res = await rpc({ action: 'mark-copied', sessionId: String(sessionId), proposalId: proposal.proposalId, confirm: understood })
+            if (!isCurrent()) return
+            setVerifyMsg(res.ok ? null : res.error || '无法记录复制状态')
+            refresh()
           } else setVerifyMsg('当前环境不支持剪贴板 API，请逐条选择命令后手动复制')
-        } catch (e) { setVerifyMsg('复制失败：' + errorText(e)) }
+        } catch (e) { if (isCurrent()) setVerifyMsg('复制失败：' + errorText(e)) }
       }
       const onVerify = () => {
+        if (!isCurrent()) return
         setVerifyMsg(null)
         setPartialInfo(null)
         rpc({ action: 'verify', sessionId: String(sessionId), proposalId: proposal.proposalId })
           .then((res) => {
+            if (!isCurrent()) return
             if (res && res.verified === true) {
               setRanInfo({ state: res.changedState })
               scheduleClose(proposal.proposalId)
             } else if (res && res.partial === true) {
               setPartialInfo({ message: res.message || '预期结果未达成', state: (res && res.changedState) || '' })
             } else {
-              setVerifyMsg((res && res.message) || '未检测到预期结果，看起来还没有执行')
+              setVerifyMsg(res?.error || res?.message || '未检测到预期结果，看起来还没有执行')
             }
           })
-          .catch((err) => { setVerifyMsg(errorText(err)) })
+          .catch((err) => { if (isCurrent()) setVerifyMsg(errorText(err)) })
       }
 
       const riskLabel = isHard ? t('高风险') : proposal.risk === 'safe' ? t('安全') : t('常规')
@@ -2420,9 +2517,9 @@ interface SyncTabProps extends RepositoryTabProps {}
         return React.createElement('div', { className: 'gg-dock gg-dock-full' }, lines)
       }
 
+      if (verifyMsg) lines.push(React.createElement('div', { className: 'gg-riskline', key: 'vmsg' }, messageText(verifyMsg)))
       if (isCopied && isPending) {
         lines.push(React.createElement('div', { className: 'gg-intent', key: 'copied' }, t('命令已用 && 连接后复制，任一步失败都会停止。面板会比对复制前后的目标状态。')))
-        if (verifyMsg) lines.push(React.createElement('div', { className: 'gg-riskline', key: 'vmsg' }, messageText(verifyMsg)))
         const acts = []
         acts.push(React.createElement('button', { key: 'verify', className: 'gg-btn primary', onClick: onVerify }, t('重新检测')))
         acts.push(React.createElement('button', { key: 'drop', className: 'gg-btn', onClick: () => doDismiss(proposal.proposalId) }, t('放弃建议')))
@@ -2498,7 +2595,7 @@ interface SyncTabProps extends RepositoryTabProps {}
     }
 
     const plugin = {
-      inject: ['slots', 'timer', 'sidebarRight', 'sidebarRightTabs', 'sessions', 'conversation'],
+      inject: ['slots', 'sidebarRight', 'sidebarRightTabs', 'sessions', 'conversation'],
       apply(ctx: AnyRecord) {
         if (typeof ctx.effect === 'function') ctx.effect(injectStyles, 'lazygit: styles')
         else injectStyles()
@@ -2506,9 +2603,10 @@ interface SyncTabProps extends RepositoryTabProps {}
         const slots = ctx.get('slots')
         if (!slots) return
 
-        const timer = ctx.get('timer') || ctx.timer
-        const intervalFn = timer && typeof timer.interval === 'function' ? timer.interval.bind(timer) : null
-        const timeoutFn = timer && typeof timer.timeout === 'function' ? timer.timeout.bind(timer) : null
+        // A required timer key would leave the plugin pending on the other Cordis generation.
+        const timer = ctx.get('std:timer') ?? ctx.get('timer')
+        const intervalFn = typeof timer?.interval === 'function' ? timer.interval.bind(timer) : browserInterval
+        const timeoutFn = typeof timer?.timeout === 'function' ? timer.timeout.bind(timer) : browserTimeout
         const openWorkbench = registerWorkbench(ctx, (panelProps) => React.createElement(GitWorkbenchPanel, {
           ...panelProps,
           intervalFn,
@@ -2523,8 +2621,10 @@ interface SyncTabProps extends RepositoryTabProps {}
         t, messageText, setLanguage, getLanguage, useLanguage,
         rpc, openSideChat,
         GitDock,
+        GitWorkbenchAction,
         GitWorkbenchPanel,
         GitChangesTab,
+        GitSyncTab,
         GitCommitActions,
         GitMergeTab, GitStashesTab, GitConflictsTab, parseConflictBlocks, chooseConflictBlock, conflictLineRanges, registerWorkbench, buildFileTree, parseReviewRows, renderRawDiffSurface, renderReviewSurface, injectStyles, filterLocalBranches,
         deriveCommitGraph, repositoryName, mutationCommand, appendCommandLog,

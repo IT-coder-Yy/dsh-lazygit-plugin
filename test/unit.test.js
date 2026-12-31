@@ -73,10 +73,10 @@ test('Client 与 Host 共用唯一 Action 数据契约', () => {
   }
 })
 
-function callHttp(handler, body, extraHeaders = {}, url = '/lazygit') {
-  return new Promise((resolve) => {
+function callHttp(handler, body, extraHeaders = {}, { method = 'POST', peer, url = '/lazygit' } = {}) {
+  return new Promise((resolve, reject) => {
     const req = new EventEmitter()
-    req.method = 'POST'
+    req.method = method
     req.url = url
     req.headers = { 'content-type': 'application/json', ...extraHeaders }
     req.destroy = () => req.emit('error', new Error('destroyed'))
@@ -85,7 +85,7 @@ function callHttp(handler, body, extraHeaders = {}, url = '/lazygit') {
       writeHead(status) { this.status = status },
       end(text) { resolve({ status: this.status, body: JSON.parse(text) }) },
     }
-    handler(req, res)
+    handler(req, res, peer).catch(reject)
     queueMicrotask(() => {
       req.emit('data', Buffer.from(JSON.stringify(body)))
       req.emit('end')
@@ -299,7 +299,7 @@ test('HTTP 路由严格按 sessionId 隔离提议', async () => {
   const propose = registered.find((definition) => definition.name === 'git_propose')
   const proposal = await propose.execute(
     { intent: '查看状态', command: 'git status', explanation: '只读' },
-    { agent: { id: 'http-session-a' }, signal: new AbortController().signal },
+    { agent: agents.get('http-session-a'), signal: new AbortController().signal },
   )
   const own = await callHttp(route.handler, { action: 'state', sessionId: 'http-session-a' })
   const other = await callHttp(route.handler, { action: 'state', sessionId: 'http-session-b' })
@@ -311,7 +311,7 @@ test('HTTP 路由严格按 sessionId 隔离提议', async () => {
 
   const hard = await propose.execute(
     { intent: '清理文件', command: 'git clean -fd', explanation: '删除未跟踪文件' },
-    { agent: { id: 'http-session-hard' }, signal: new AbortController().signal },
+    { agent: agents.get('http-session-hard'), signal: new AbortController().signal },
   )
   const copyWithoutConfirm = await callHttp(route.handler, { action: 'mark-copied', sessionId: 'http-session-hard', proposalId: hard.proposalId })
   const copyWithConfirm = await callHttp(route.handler, { action: 'mark-copied', sessionId: 'http-session-hard', proposalId: hard.proposalId, confirm: true })
@@ -543,7 +543,7 @@ for (const query of ['', '?v=0.868']) test(`字体只从固定路径提供，保
   }
   assert.strictEqual((await request(path, 'GET', { cookie: '' })).status, 401)
   assert.strictEqual((await request(path, 'GET', { 'sec-fetch-site': 'cross-site' })).status, 403)
-  const post = await callHttp(route.handler, { action: 'state', sessionId: 'test' }, { cookie: 'session' }, path)
+  const post = await callHttp(route.handler, { action: 'state', sessionId: 'test' }, { cookie: 'session' }, { url: path })
   assert.strictEqual(post.status, 405)
   assert.strictEqual((await request('/lazygit')).status, 405)
   assert.strictEqual((await request('/lazygit/fonts/OFL.txt')).status, 405)
@@ -559,11 +559,175 @@ for (const query of ['', '?v=0.868']) test(`字体只从固定路径提供，保
   assert.ok(font.body.equals(readFileSync(join(__dirname, '..', asset))))
 })
 
-test('认证服务缺失时 Web 操作失败关闭', async () => {
+function webRoute(connection, extra = {}) {
   let route
-  plugin.apply({ get: (key) => key === 'webServer' ? { register(definition) { route = definition } } : null })
-  const response = await callHttp(route.handler, { action: 'state', sessionId: 'test' })
-  assert.strictEqual(response.status, 503)
+  const services = { ...extra, webServer: { register(definition) { route = definition } }, connection }
+  plugin.apply({ get: key => services[key] })
+  return route
+}
+
+const signalPipe = "C:\\Program Files\\Git\\usr\\bin\\sh.exe: *** fatal error - couldn't create signal pipe, Win32 error 5"
+const msysInit = 'sh.exe: *** fatal error - NtCreateDirectoryObject(\\BaseNamedObjects\\msys-2.0S5-168a4e9336f4fb90): 0xC0000022'
+const workspace = { mode: 'workspace-write' }
+
+function mockWindows(t) {
+  const runtime = { ...process, platform: 'win32' }
+  t.mock.getter(globalThis, 'process', () => runtime)
+  return runtime
+}
+
+test('Windows 仅在 Git 尚未连接时尝试一次本地传输，保留原权限和真实失败结果', async t => {
+  const runtime = mockWindows(t)
+  const fatal = '\nfatal: Could not read from remote repository.'
+  const calls = []
+  let original, reply
+  const shell = {
+    program: { dialect: 'pwsh' }, resolve: spec => spec,
+    run: async spec => { calls.push(spec); return spec.stdin ? reply : original },
+  }
+  const repo = new helpers.GitRepositoryService(shell)
+  const run = (command, mode = workspace) => {
+    calls.length = 0
+    return repo.run('repo', command, 10000, 100000, undefined, mode)
+  }
+  for (const [command, error, remote] of [
+    ["git fetch 'zeta/team'", msysInit, 'zeta/team'], ['git pull --ff-only', signalPipe, ''],
+    ["git 'push' '-u' 'origin' 'main'", signalPipe, 'origin'], ['git push', msysInit, ''],
+  ]) {
+    original = { exitCode: 1, stderr: { text: error + fatal } }
+    const outcome = { exitCode: 1, stderr: { text: 'non-fast-forward' } }
+    reply = { exitCode: 0, stdout: { text: JSON.stringify(outcome) } }
+    assert.deepStrictEqual(await run(command), outcome)
+    assert.strictEqual(calls.length, 2)
+    assert.strictEqual(calls[1].sandboxPolicy, workspace)
+    const input = JSON.parse(Buffer.from(calls[1].stdin.match(/Buffer.from\('([^']+)'/)[1], 'base64'))
+    assert.deepStrictEqual(input, { args: parseCommand(command).args.slice(1), remote })
+  }
+  reply = { exitCode: 0, stdout: { text: '' } }
+  assert.strictEqual(await run('git push'), original)
+  assert.strictEqual(calls.length, 2)
+  for (const [command, overrides = {}, mode] of [
+    ['git push', { timedOut: true }], ['git push', { aborted: true }],
+    ['git push', { stdout: { text: 'already pushed' } }],
+    ['git push', { stderr: { text: 'remote: ' + signalPipe + fatal } }],
+    ['git push', { stderr: { text: signalPipe + fatal + '\nTo second-remote' } }],
+    ['git push', { stderr: { text: signalPipe + '\nerror: failed to push some refs' } }],
+    ['git push --force origin main'], ['git fetch --all'], ['git stash push'],
+    ['git push', {}, { mode: 'read-only' }], ['git push', {}, { mode: 'danger-full-access' }],
+  ]) {
+    original = { exitCode: 128, stderr: { text: signalPipe + fatal }, ...overrides }
+    assert.strictEqual(await run(command, mode), original)
+    assert.strictEqual(calls.length, 1, command)
+  }
+  runtime.platform = 'linux'
+  assert.strictEqual(await run('git push'), original)
+  assert.strictEqual(calls.length, 1)
+})
+
+test('工作台 fetch 遇到 Windows 信号管道故障时保留原错误和手动分析记录', async t => {
+  mockWindows(t)
+  const sessionId = 'signal-pipe-fetch'
+  t.mock.method(helpers.GitRepositoryService.prototype, 'fetchRemote', async () => ({
+    ok: false, code: 'GIT_FAILED', message: '获取远程更新失败', diagnostics: signalPipe,
+  }))
+  const route = webRoute({ requestRejection: () => undefined }, {
+    sessions: { get: () => ({ header: { cwd: '/tmp/repo' } }) },
+    sandboxPolicy: { resolve: () => workspace },
+    shell: { program: { dialect: 'pwsh' }, resolve: spec => spec, run: async () => ({ stdout: { text: '## main' } }) },
+  })
+  const { body } = await callHttp(route.handler, { action: 'fetch', sessionId, operationId: 'fetch-1', remote: 'origin' })
+  assert.strictEqual(body.ok, false)
+  assert.strictEqual(body.code, 'GIT_FAILED')
+  assert.strictEqual(body.failure.code, 'WINDOWS_SIGNAL_PIPE')
+  assert.strictEqual(body.failure.source, 'workbench')
+  assert.strictEqual(body.failure.stderr, signalPipe)
+  assert.strictEqual(body.failure.diagnostics, '## main')
+  assert.ok(!body.recovery)
+  const record = helpers.findProposal(sessionId, body.analysis.proposalId)
+  assert.strictEqual(record.needsAgentAnalysis, true)
+  assert.deepStrictEqual(record.failure, body.failure)
+})
+
+test('提议只根据失败步骤识别 Git 同步时的 sh.exe 故障，保留已执行步骤', async t => {
+  mockWindows(t)
+  const shell = {
+    program: { dialect: 'pwsh' }, resolve: spec => spec,
+    run: async ({ command }) => command.includes('status')
+      ? { exitCode: 0, stdout: { text: '## main' } }
+      : { exitCode: 128, stderr: { text: command.includes('fetch') ? msysInit : signalPipe + '\nerror: failed to push some refs' } },
+  }
+  for (const [failed, code] of [
+    ['git pull --ff-only', 'WINDOWS_SIGNAL_PIPE'], ['git push -u origin main', 'WINDOWS_SIGNAL_PIPE'],
+    ['git fetch origin', 'WINDOWS_MSYS_INIT'], ['git stash push', 'GIT_FAILED'],
+  ]) {
+    const steps = ['git status', failed].map(command => ({ command, result: null }))
+    const proposal = storedProposal({ command: 'git status && ' + failed, steps })
+    const result = await helpers.executeRegisteredProposal(shell, proposal, undefined, workspace)
+    assert.strictEqual(result.ok, false)
+    assert.strictEqual(result.failure.code, code)
+    assert.strictEqual(result.failure.command, failed)
+    assert.strictEqual(result.failure.stderr, steps[1].result.stderr)
+    assert.strictEqual(result.failure.mayHavePartialChanges, true)
+    assert.strictEqual(result.recovery, null)
+    assert.strictEqual(result.analysis.proposalId, proposal.proposalId)
+  }
+})
+
+test('普通同步错误、仅诊断出现的信号管道信息和其他环境不改变错误码', async t => {
+  const runtime = mockWindows(t)
+  const cases = [
+    { error: 'Permission denied (publickey).' },
+    { error: '! [rejected] main -> main (non-fast-forward)' },
+    { error: signalPipe.replace('sh.exe', 'bash.exe') },
+    { error: signalPipe + '0' },
+    { error: msysInit.replace('msys-', 'other-') },
+    { error: msysInit.replace('0xC0000022', '0xC0000034') },
+    { error: msysInit, mode: 'danger-full-access' },
+    { error: 'fatal: failed to push', diagnostics: signalPipe },
+    { code: 'TIMEOUT' }, { code: 'STATE_CONFLICT' },
+    { mode: 'read-only' }, { mode: 'danger-full-access' }, { platform: 'linux' },
+  ]
+  for (const [index, entry] of cases.entries()) {
+    const { error = signalPipe, diagnostics = '', code = 'GIT_FAILED', mode = 'workspace-write' } = entry
+    runtime.platform = entry.platform ?? 'win32'
+    const shell = { program: { dialect: 'pwsh' }, resolve: spec => spec, run: async () => ({ stdout: { text: diagnostics } }) }
+    const result = await helpers.recoverFailedCommand(shell, 'pipe-negative', '/tmp/repo', String(index),
+      'push', 'git push', '推送失败', error, code, '', { mode })
+    assert.strictEqual(result.failure.code, code, JSON.stringify(entry))
+  }
+})
+
+test('新版 WebServer 只信任宿主传入的 owner 身份，保留请求限制', async () => {
+  const route = webRoute({ admit() { assert.fail('WebServer 已完成认证') } })
+  assert.strictEqual(route.auth, 'required')
+  const peer = { principal: { kind: 'owner' } }
+  const body = { action: 'state', sessionId: 'web-owner' }
+  const response = await callHttp(route.handler, body, {}, { peer })
+  assert.strictEqual(response.status, 200)
+  assert.strictEqual(response.body.ok, true)
+  assert.strictEqual((await callHttp(route.handler, body, {}, { peer, method: 'GET' })).status, 405)
+  assert.strictEqual((await callHttp(route.handler, body, { 'sec-fetch-site': 'cross-site' }, { peer })).status, 403)
+  assert.strictEqual((await callHttp(route.handler, body, { 'content-type': 'text/plain' }, { peer })).status, 415)
+})
+
+test('无身份、身份不完整和非 owner 请求不能通过正文声明授权', async () => {
+  const route = webRoute({})
+  const body = { action: 'stage-all', sessionId: 'untrusted', operationId: 'denied', peer: { principal: { kind: 'owner' } } }
+  for (const [peer, expected] of [[undefined, 401], [{}, 403], [{ principal: { kind: 'guest' } }, 403]]) {
+    const response = await callHttp(route.handler, body, {}, { peer })
+    assert.strictEqual(response.status, expected)
+    assert.strictEqual(response.body.ok, false)
+  }
+})
+
+test('认证服务缺失或校验抛错时拒绝请求，不泄露认证错误详情', async () => {
+  for (const connection of [null, { requestRejection() { throw new Error('private failure') } }]) {
+    const route = webRoute(connection)
+    const response = await callHttp(route.handler, { action: 'state', sessionId: 'test' })
+    assert.strictEqual(response.status, 503)
+    assert.strictEqual(response.body.ok, false)
+    assert.doesNotMatch(response.body.error, /private failure/)
+  }
 })
 
 for (const current of [undefined, '/tmp/current-worktree']) test(`已加载会话使用${current ? '新版当前目录' : '旧版创建目录'}并保留沙箱边界`, async () => {

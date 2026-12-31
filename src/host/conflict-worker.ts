@@ -1,16 +1,13 @@
-import { quoteShellArg } from './command-policy'
-
 // Runs inside the same Harness Shell sandbox as every Git action. Keeping file IO
 // here avoids bypassing the session's filesystem permissions from the Host process.
 const worker = String.raw`
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const { execFileSync } = require('node:child_process');
-const input = JSON.parse(Buffer.from(process.argv[1], 'base64').toString('utf8'));
 const LIMIT = 48 * 1024;
 const fail = (message, code = 'STATE_CONFLICT') => { throw Object.assign(new Error(message), { code }); };
-const git = (...args) => execFileSync('git', args, { encoding: 'utf8', maxBuffer: 8 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_EDITOR: 'true', GIT_SEQUENCE_EDITOR: 'true' } });
+const gitOptions = { encoding: 'utf8', maxBuffer: 8 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_EDITOR: 'true', GIT_SEQUENCE_EDITOR: 'true' } };
+const git = (...args) => execGit(args, gitOptions);
 const hash = value => crypto.createHash('sha256').update(value).digest('hex');
 const exists = file => fs.existsSync(file);
 const gitPath = name => git('rev-parse', '--git-path', name).trim();
@@ -128,7 +125,7 @@ function detail(file) {
     if (!['100644', '100755'].includes(row.mode)) return { exists: true, text: null, mode: row.mode, reason: '符号链接或子模块，请使用外部工具处理' };
     const size = Number(git('cat-file', '-s', row.oid).trim());
     if (size > LIMIT) return { exists: true, text: null, mode: row.mode, reason: '文件超过 48 KiB，请使用外部工具处理' };
-    return version(execFileSync('git', ['cat-file', 'blob', row.oid], { maxBuffer: LIMIT + 1024 }), row.mode);
+    return version(execGit(['cat-file', 'blob', row.oid], { maxBuffer: LIMIT + 1024 }), row.mode);
   });
   const op = operationState();
   const squash = op.mergeMode === 'squash' ? squashState() : null;
@@ -174,7 +171,10 @@ function editCommit() {
   if (input.action === 'amend-message') {
     if (typeof input.message !== 'string' || !input.message.trim() || Buffer.byteLength(input.message) > LIMIT || /[\0\r]/.test(input.message)) fail('提交说明必须是 48 KiB 以内的非空文本，不得包含 NUL 或回车', 'INVALID_ARGUMENT');
     // --only without paths amends the message while preserving the real index.
-    git('commit', '--amend', '--only', '--allow-empty', '--cleanup=verbatim', '-m', input.message);
+    // Match -m's final newline without putting a long message on the Windows command line.
+    const message = input.message.endsWith('\n') ? input.message : input.message + '\n';
+    execGit(['commit', '--amend', '--only', '--allow-empty', '--cleanup=verbatim', '-F', '-'],
+      { ...gitOptions, stdio: 'pipe', input: message });
   } else if (input.action === 'amend-commit') {
     if (!snapshot.staged) fail('没有已暂存的改动，请先暂存需要补充的文件');
     git('commit', '--amend', '--no-edit', '--cleanup=verbatim');
@@ -225,7 +225,7 @@ function main() {
     const full = safePath(input.path);
     if (input.action === 'save-conflict') {
       if (!before.editable) fail('该文件不支持文本编辑');
-      const content = Buffer.from(input.contentBase64, 'base64');
+      const content = Buffer.from(input.content);
       if (content.length > LIMIT || content.includes(0)) fail('结果必须是 48 KiB 以内的 UTF-8 文本', 'INVALID_ARGUMENT');
       const parent = path.dirname(full);
       fs.mkdirSync(parent, { recursive: true });
@@ -292,11 +292,6 @@ catch (error) {
 }
 `
 
-export function conflictWorkerCommand(action: string, payload: Record<string, unknown>): string {
-  const data = { ...payload }
-  if (typeof data.content === 'string') {
-    data.contentBase64 = Buffer.from(data.content).toString('base64')
-    delete data.content
-  }
-  return quoteShellArg(process.execPath) + ' -e ' + quoteShellArg(worker) + ' ' + quoteShellArg(Buffer.from(JSON.stringify({ ...data, action })).toString('base64'))
+export function conflictWorkerCommand(action: string, payload: Record<string, unknown>) {
+  return { script: worker, input: { ...payload, action } }
 }

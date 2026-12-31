@@ -53,6 +53,11 @@ export function quoteShellArg(value: unknown): string {
   return "'" + String(value).replace(/'/g, "'\\''") + "'"
 }
 
+// PowerShell treats typographic single quotes as delimiters too.
+export function quotePowerShellArg(value: unknown): string {
+  return "'" + String(value).replace(/['\u2018-\u201b]/g, '$&$&') + "'"
+}
+
 export function parseCommand(command: unknown): ParseResult {
   if (typeof command !== 'string' || command.trim().length === 0) return { ok: false, error: '命令为空' }
   if (command.length > MAX_COMMAND_LENGTH) return { ok: false, error: '命令过长（最多 800 字符）' }
